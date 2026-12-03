@@ -77,9 +77,16 @@ func (o *LifecycleOwner) Replay(ctx context.Context, cap ev.ReadCapability, toke
 	defer finish()
 	ctx = bounded
 
-	if err = cap.Authorize(); err != nil {
-		return
+	ctx, release, err := cap.Bind(ctx)
+	if err != nil {
+		return page, err
 	}
+	defer release()
+	defer func() {
+		if revoked := cap.Authorize(); revoked != nil {
+			page, err = ev.ReplayPage{}, revoked
+		}
+	}()
 	if limit < 0 || limit > ev.MaxTurnEvents {
 		return page, ev.ErrCapacityExceeded
 	}
@@ -112,7 +119,16 @@ func (o *LifecycleOwner) Replay(ctx context.Context, cap ev.ReadCapability, toke
 	if kind == "box" {
 		scope = box
 	}
-	if err = db.withinSQLTransaction(ctx, func(tx *sql.Tx) error { return eventPruneAge(ctx, tx, time.Now().UTC().Format(ev.TimestampLayout)) }); err != nil {
+	// Resolve invalid and wrong-scope tokens before touching any journal rows.
+	var requestedEpoch string
+	var requested uint64
+	if token != "" {
+		requestedEpoch, requested, err = decodeEventCursor(s, token, scope)
+		if err != nil {
+			return page, err
+		}
+	}
+	if err = db.pruneReplayAge(ctx); err != nil {
 		return page, ev.ErrUnavailable
 	}
 	tx, err := db.db.BeginTx(ctx, nil)
@@ -131,12 +147,8 @@ func (o *LifecycleOwner) Replay(ctx context.Context, cap ev.ReadCapability, toke
 	}
 	n := high
 	if token != "" {
-		var ep string
-		ep, n, err = decodeEventCursor(s, token, scope)
-		if err != nil {
-			return page, err
-		}
-		if ep != epoch || n < floor || n > high {
+		n = requested
+		if requestedEpoch != epoch || n < floor || n > high {
 			return page, ev.ErrReconcileRequired
 		}
 	}
@@ -145,7 +157,7 @@ func (o *LifecycleOwner) Replay(ctx context.Context, cap ev.ReadCapability, toke
 	if err = tx.QueryRowContext(ctx, "SELECT count(*),min(sequence),max(sequence) FROM tc_event_journal WHERE scope=?", scope).Scan(&count, &min, &max); err != nil {
 		return page, ev.ErrUnavailable
 	}
-	if count != high-floor || count > 0 && (!min.Valid || uint64(min.Int64) != floor+1 || !max.Valid || uint64(max.Int64) != high) {
+	if floor > high || count != high-floor || count > 0 && (!min.Valid || uint64(min.Int64) != floor+1 || !max.Valid || uint64(max.Int64) != high) {
 		s.fenced.Store(true)
 		return page, ev.ErrUnavailable
 	}
@@ -177,8 +189,46 @@ func (o *LifecycleOwner) Replay(ctx context.Context, cap ev.ReadCapability, toke
 		return ev.ReplayPage{}, ev.ErrUnavailable
 	}
 	page.Complete = n == high
-	if err = cap.Authorize(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return ev.ReplayPage{}, err
 	}
 	return page, nil
+}
+
+// pruneReplayAge is maintenance, independent of domain commits. A stream
+// cancellation rolls back this transaction explicitly so database/sql does
+// not race cleanup against commit. It never wakes the dispatcher itself.
+func (db *Database) pruneReplayAge(ctx context.Context) error {
+	conn, err := db.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The leased connection and owner gate are already held. BEGIN is
+	// deferred, and all statements still use the bounded caller context.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return err
+	}
+	defer eventRollback(db, tx)
+	collector, err := eventBegin(db, tx)
+	if err != nil {
+		return err
+	}
+	defer eventEnd(tx)
+	if err := eventPruneAge(ctx, tx, time.Now().UTC().Format(ev.TimestampLayout)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		db.events.fenced.Store(true)
+		return err
+	}
+	collector.committed()
+	return nil
 }

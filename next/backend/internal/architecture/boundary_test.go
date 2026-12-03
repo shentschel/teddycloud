@@ -261,3 +261,16 @@ func TestEventApplicationBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEventSSEBoundary(t *testing.T) {
+	root := backendSourceRoot(t)
+	const sse = "github.com/shentschel/teddycloud/next/backend/internal/adapters/sse"
+	assertForbiddenImports(t, root, []string{sse}, func(path string) bool {
+		return strings.HasSuffix(path, "_test.go")
+	})
+	assertForbiddenImports(t, filepath.Join(root, "internal", "adapters", "sse"), []string{
+		"github.com/shentschel/teddycloud/next/backend/internal/adapters/sqlite",
+	}, func(path string) bool {
+		return strings.HasSuffix(path, "_test.go")
+	})
+}

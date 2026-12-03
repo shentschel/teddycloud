@@ -1,6 +1,7 @@
 package eventhub
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -11,7 +12,7 @@ type Authority struct {
 	tenant, instance string
 	generation, next uint64
 	closed           bool
-	watchers         map[uint64]func()
+	watchers         map[*byte]func()
 }
 type ReadCapability struct {
 	authority      *Authority
@@ -108,13 +109,41 @@ func (c ReadCapability) watch(callback func()) (func(), error) {
 		return nil, ErrRevoked
 	}
 	if a.watchers == nil {
-		a.watchers = make(map[uint64]func())
+		a.watchers = make(map[*byte]func())
 	}
-	if _, exists := a.watchers[c.id]; exists {
-		return nil, ErrCapacityExceeded
+	key := new(byte)
+	a.watchers[key] = callback
+	return func() {
+		a.mu.Lock()
+		delete(a.watchers, key)
+		a.mu.Unlock()
+	}, nil
+}
+
+// Bind gives a bounded operation a context canceled on grant expiry or revocation.
+// The caller must release it, then use Authorize to distinguish revocation from
+// cancellation inherited from the parent.
+func (c ReadCapability) Bind(parent context.Context) (context.Context, context.CancelFunc, error) {
+	if parent == nil {
+		return nil, nil, ErrInvalidEvent
 	}
-	a.watchers[c.id] = callback
-	return func() { a.mu.Lock(); delete(a.watchers, c.id); a.mu.Unlock() }, nil
+	ctx, cancel := c.withExpiry(parent)
+	unwatch, err := c.watch(cancel)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return ctx, func() {
+		unwatch()
+		cancel()
+	}, nil
+}
+
+func (c ReadCapability) withExpiry(parent context.Context) (context.Context, context.CancelFunc) {
+	if c.expires.IsZero() {
+		return context.WithCancel(parent)
+	}
+	return context.WithDeadline(parent, c.expires)
 }
 func (c ReadCapability) Authorize() error {
 	a := c.authority

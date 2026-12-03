@@ -2,11 +2,15 @@ package eventhub
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
 
+var ErrStreamShutdown = errors.New("event stream shutdown")
+
 type Service struct {
+	writers       sync.WaitGroup
 	mu            sync.Mutex
 	journal       Journal
 	subscriptions []*Subscription
@@ -37,36 +41,71 @@ func (h *Service) Hint() {
 	}
 }
 func (h *Service) Subscribe(ctx context.Context, cap ReadCapability, cursor string) (*Subscription, error) {
+	return h.subscribe(ctx, cap, cursor, false)
+}
+
+// SubscribeWriter tracks a single admitted transport task until its release.
+// The handler owns the writer and calls release after all its I/O completes.
+func (h *Service) SubscribeWriter(ctx context.Context, cap ReadCapability, cursor string) (*Subscription, func(), error) {
+	s, err := h.subscribe(ctx, cap, cursor, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	release := sync.OnceFunc(func() {
+		h.mu.Lock()
+		h.closeSubscription(s, ErrRevoked)
+		h.removeSubscription(s)
+		h.mu.Unlock()
+		h.writers.Done()
+	})
+	return s, release, nil
+}
+
+func (h *Service) subscribe(ctx context.Context, cap ReadCapability, cursor string, writer bool) (_ *Subscription, err error) {
 	if ctx == nil {
 		return nil, ErrInvalidEvent
 	}
 	if h == nil {
 		return nil, ErrUnavailable
 	}
-	if err := cap.Authorize(); err != nil {
-		return nil, err
-	}
-	page, err := h.journal.Replay(ctx, cap, cursor, 0)
+	defer func() {
+		if err != nil {
+			h.mu.Lock()
+			h.diagnostics.DeniedAdmissions++
+			h.countFailureLocked(err)
+			h.mu.Unlock()
+		}
+	}()
+
+	admission, release, err := cap.Bind(ctx)
 	if err != nil {
 		return nil, err
+	}
+	defer release()
+	page, err := h.journal.Replay(admission, cap, cursor, 0)
+	if revoked := cap.Authorize(); revoked != nil {
+		return nil, revoked
+	}
+	if err != nil {
+		return nil, err
+	}
+	if writer && cursor == "" {
+		return nil, ErrReconcileRequired
 	}
 	if cursor == "" {
 		cursor = page.Barrier
 	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return nil, ErrRevoked
+		return nil, ErrStreamShutdown
 	}
-	if err := cap.Authorize(); err != nil {
+	if err := admission.Err(); err != nil {
 		return nil, err
 	}
-	active, stream := 0, 0
+	stream := 0
 	for _, s := range h.subscriptions {
-		if s.closed {
-			continue
-		}
-		active++
 		if s.capability.SameGrant(cap) {
 			return nil, ErrCapacityExceeded
 		}
@@ -74,35 +113,49 @@ func (h *Service) Subscribe(ctx context.Context, cap ReadCapability, cursor stri
 			stream++
 		}
 	}
-	if active >= MaxSubscribers || stream >= MaxStreamSubscribers {
-		h.diagnostics.DeniedAdmissions++
+	if len(h.subscriptions) >= MaxSubscribers || stream >= MaxStreamSubscribers {
 		return nil, ErrCapacityExceeded
 	}
-	s := &Subscription{service: h, capability: cap, cursor: cursor, wake: make(chan struct{}, 1)}
-	unwatch, err := cap.watch(func() { h.mu.Lock(); defer h.mu.Unlock(); h.closeSubscription(s, ErrRevoked) })
+
+	live, stop := cap.withExpiry(ctx)
+	s := &Subscription{service: h, capability: cap, ctx: live, stop: stop, cursor: cursor, wake: make(chan struct{}, 1), writer: writer}
+	unwatch, err := cap.watch(func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.closeSubscription(s, ErrRevoked)
+	})
 	if err != nil {
+		stop()
 		return nil, err
 	}
 	s.unwatch = unwatch
-	live := h.subscriptions[:0]
-	for _, old := range h.subscriptions {
-		if !old.closed {
-			live = append(live, old)
-		}
+	s.stopWatch = context.AfterFunc(live, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		s.checkLocked()
+	})
+	if writer {
+		h.writers.Add(1)
 	}
-	h.subscriptions = append(live, s)
+	h.subscriptions = append(h.subscriptions, s)
 	h.diagnostics.ActiveSubscribers++
 	h.Hint()
 	return s, nil
 }
+
+func (h *Service) countFailureLocked(err error) {
+	if errors.Is(err, ErrReconcileRequired) {
+		h.diagnostics.Gaps++
+	}
+}
+
 func (h *Service) run(ctx context.Context) {
 	defer func() {
 		h.mu.Lock()
 		h.closed = true
-		for _, s := range h.subscriptions {
-			h.closeSubscription(s, ErrRevoked)
-		}
+		h.closeSubscriptions()
 		h.mu.Unlock()
+		h.writers.Wait()
 		close(h.done)
 	}()
 	timer := time.NewTicker(time.Second)
@@ -152,32 +205,27 @@ func (h *Service) run(ctx context.Context) {
 				break
 			}
 			s := turns[i]
-			cursor, closed := s.cursor, s.closed
-			call, cancel := context.WithTimeout(ctx, time.Second)
-			if !closed {
-				s.cancel = cancel
-			}
-			h.mu.Unlock()
-			if closed {
-				cancel()
+			cursor := s.cursor
+			if s.checkLocked() != nil {
+				h.mu.Unlock()
 				continue
 			}
+			call, cancel := context.WithTimeout(s.ctx, time.Second)
+			stop := context.AfterFunc(ctx, cancel)
+			h.mu.Unlock()
 			page, err := h.journal.Replay(call, s.capability, cursor, MaxTurnEvents)
+			stop()
 			cancel()
 			h.mu.Lock()
-			s.cancel = nil
-			if !s.closed {
-				if err == nil {
-					err = s.capability.Authorize()
-				}
+			if s.checkLocked() == nil {
 				if err != nil {
 					h.closeSubscription(s, err)
 				} else {
 					turn := 0
 					for _, r := range page.Records {
-						charge := recordCharge(r)
+						charge := r.FrameSize()
 						turn += charge
-						if len(r.Bytes) > MaxEnvelopeBytes || len(r.Cursor) > 512 || turn > MaxTurnBytes || len(s.queue) >= MaxQueueEvents || s.charged+charge > MaxQueueBytes || h.diagnostics.QueuedBytes+uint64(charge) > MaxQueuedBytes {
+						if len(r.Bytes) > MaxEnvelopeBytes || len(r.Cursor) > 512 || charge > MaxFrameBytes || turn > MaxTurnBytes || len(s.queue) >= MaxQueueEvents || s.charged+charge > MaxQueueBytes || h.diagnostics.QueuedBytes+uint64(charge) > MaxQueuedBytes {
 							h.diagnostics.SlowDisconnects++
 							h.closeSubscription(s, ErrCapacityExceeded)
 							break
@@ -217,9 +265,7 @@ func (h *Service) Close(ctx context.Context) error {
 	h.mu.Lock()
 	if !h.closed {
 		h.closed = true
-		for _, s := range h.subscriptions {
-			h.closeSubscription(s, ErrRevoked)
-		}
+		h.closeSubscriptions()
 		h.cancel()
 	}
 	h.mu.Unlock()
