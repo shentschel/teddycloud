@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,5 +82,85 @@ func TestEventMilestone(t *testing.T) {
 	after := eventScope(t, o, "box", box)
 	if _, err := o.Replay(t.Context(), after, second.Cursor, 16); err != ev.ErrInvalidCursor {
 		t.Fatal("restored database reused old cursor", err)
+	}
+}
+
+func TestEventMilestoneRestartPreservesOwnerReceipt(t *testing.T) {
+	o := blobOwner(t)
+	h, err := o.NewEventHub(t.Context(), eventTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap := eventScope(t, o, "control", "")
+	cursor := eventBarrier(t, o, cap)
+	command, key := blobCommand(t, 1, false), blobKey(t, 1)
+	receipt, err := blobRecord(t, o, key, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := o.Replay(t.Context(), cap, cursor, 16)
+	if err != nil || len(page.Records) != 1 {
+		t.Fatal("committed owner fact", err)
+	}
+	committed := page.Records[0]
+	domainRows := func(owner *LifecycleOwner) map[string][][]any {
+		rows := registrationSchemaRows(t, owner.database.db)
+		for table := range rows {
+			if strings.HasPrefix(table, "tc_event_") {
+				delete(rows, table)
+			}
+		}
+		return rows
+	}
+	before := domainRows(o)
+	path := o.config.Path
+	if err := o.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+		t.Fatal("old hub cleanup", d)
+	}
+	reopened, err := OpenLifecycleOwner(t.Context(), Config{Path: path}, SchemaMigrations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := reopened.NewEventHub(t.Context(), eventTenant); err != nil {
+		t.Fatal(err)
+	}
+	fresh := eventScope(t, reopened, "control", "")
+	page, err = reopened.Replay(t.Context(), fresh, cursor, 16)
+	if err != nil || len(page.Records) != 2 || !page.Complete {
+		t.Fatal("restart suffix", len(page.Records), err)
+	}
+	if page.Records[0].Cursor != committed.Cursor || !bytes.Equal(page.Records[0].Bytes, committed.Bytes) {
+		t.Fatal("restart changed durable identity")
+	}
+	e, err := ev.Decode(page.Records[1].Bytes)
+	if err != nil || e.Type != ev.StorageInvalidated {
+		t.Fatal("missing restart invalidation", err)
+	}
+	if p, ok := e.Payload.(ev.InvalidationPayload); !ok || p.Reason != "restart" {
+		t.Fatal("unexpected lifecycle fact")
+	}
+	got, found, err := blobLookup(t, reopened, key, command)
+	if err != nil || !found || !reflect.DeepEqual(got, receipt) {
+		t.Fatal("durable receipt changed", found, err)
+	}
+	checkpoint := eventBarrier(t, reopened, fresh)
+	retry, err := blobRecord(t, reopened, key, command)
+	if err != nil || !reflect.DeepEqual(retry, receipt) {
+		t.Fatal("exact retry changed outcome", err)
+	}
+	page, err = reopened.Replay(t.Context(), fresh, checkpoint, 16)
+	if err != nil || len(page.Records) != 0 || page.Barrier != checkpoint {
+		t.Fatal("exact retry republished fact", err)
+	}
+	if !reflect.DeepEqual(before, domainRows(reopened)) {
+		t.Fatal("restart/replay/retry changed owner tables or receipts")
 	}
 }

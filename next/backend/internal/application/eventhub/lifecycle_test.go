@@ -3,6 +3,7 @@ package eventhub
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -133,5 +134,122 @@ func TestEventLifecycleWriterRelease(t *testing.T) {
 	}
 	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
 		t.Fatal(d)
+	}
+}
+
+func TestEventLifecyclePublicationInFlight(t *testing.T) {
+	for _, action := range []string{"cancel", "unsubscribe", "revoke", "close"} {
+		t.Run(action, func(t *testing.T) {
+			f := acceptanceQueues(t)
+			s := f.subscribe(t, "")
+			f.until(t, func(Diagnostics) bool { return true })
+			call := f.pending // Replay is admitted and blocked outside the hub lock.
+			record := acceptanceSizedRecords(t, "", 1100)[0]
+			start := make(chan struct{})
+			published, finished := make(chan struct{}), make(chan error, 1)
+			go func() {
+				defer close(published)
+				<-start
+				select {
+				case call.reply <- ReplayPage{Records: []Record{record}, Complete: true}:
+				case <-call.ctx.Done():
+				}
+			}()
+			go func() {
+				<-start
+				switch action {
+				case "cancel":
+					s.stop()
+				case "unsubscribe":
+					s.Close()
+				case "revoke":
+					f.a.Revoke()
+				case "close":
+					finished <- f.h.Close(f.ctx)
+					return
+				}
+				finished <- nil
+			}()
+			close(start)
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-f.ctx.Done():
+				t.Fatal("lifecycle action did not join")
+			}
+			select {
+			case <-published:
+			case <-f.ctx.Done():
+				t.Fatal("publisher did not join")
+			}
+			want := ErrRevoked
+			if action == "cancel" {
+				want = context.Canceled
+			} else if action == "close" {
+				want = ErrStreamShutdown
+			}
+			if err := s.Check(); !errors.Is(err, want) {
+				t.Fatal("wrong terminal publication outcome", err, want)
+			}
+			s.Close()
+			if err := f.h.Close(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.h.mu.Lock()
+			retained := len(s.queue) + s.charged + len(f.h.subscriptions)
+			f.h.mu.Unlock()
+			if retained != 0 {
+				t.Fatal("publication retained closed state", retained)
+			}
+			select {
+			case <-f.h.done:
+			default:
+				t.Fatal("dispatcher not joined")
+			}
+		})
+	}
+}
+
+func TestEventLifecycleConcurrentWriterRelease(t *testing.T) {
+	f := acceptanceQueues(t)
+	cap, err := f.a.IssueRead("control", "", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, release, err := f.h.SubscribeWriter(f.ctx, cap, "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.until(t, func(Diagnostics) bool { return true })
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Go(func() { <-start; s.Close(); release(); release() })
+	}
+	workers.Go(func() { <-start; f.a.Revoke() })
+	closed := make(chan error, 1)
+	go func() { <-start; closed <- f.h.Close(f.ctx) }()
+	close(start)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-f.ctx.Done():
+		t.Fatal("close did not join writer")
+	}
+	joined := make(chan struct{})
+	go func() { workers.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-f.ctx.Done():
+		t.Fatal("release workers did not join")
+	}
+	select {
+	case <-s.Context().Done():
+	default:
+		t.Fatal("expiry context retained")
 	}
 }

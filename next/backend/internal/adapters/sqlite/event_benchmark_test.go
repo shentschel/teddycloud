@@ -12,7 +12,7 @@ import (
 	ev "github.com/shentschel/teddycloud/next/backend/internal/application/eventhub"
 )
 
-// Reproduce with -run '^$' -bench '^BenchmarkEventAcceptance' -benchtime=3x
+// Reproduce with -run '^$' -bench '^BenchmarkEventAcceptance' -benchtime=100x
 // -count=1 -benchmem. FreshSchema is application-cold, not OS-cache-cold.
 // Every fixture uses temporary SQLite and trusted synthetic observations.
 func acceptanceBenchmarkOwner(b *testing.B) (*LifecycleOwner, *ev.Service) {
@@ -170,14 +170,22 @@ func BenchmarkEventAcceptanceAppendDelivery(b *testing.B) {
 	acceptanceBenchmarkProfile(b, "warm sequential append and dequeue; one outstanding record; retained journal bounded by production limits")
 	samples := make([]time.Duration, 0, min(b.N, 1024))
 	var sampledPeak uint64
+	appendSamples := make([]time.Duration, 0, min(b.N, 1024))
+	tasksBefore := runtime.NumGoroutine()
+	fixtureBytes := 0
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		appendStart := time.Now()
 		raw, err := o.ObserveEvent(b.Context(), lease, uint64(i+1), ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}})
 		if err != nil {
 			b.Fatal(err)
 		}
 		start := time.Now() // Commit-return to dequeue, not exact internal commit/enqueue.
+		fixtureBytes += len(raw)
+		if len(appendSamples) < cap(appendSamples) {
+			appendSamples = append(appendSamples, start.Sub(appendStart))
+		}
 		sampledPeak = max(sampledPeak, h.Diagnostics().QueuedBytes)
 		ctx, cancel := context.WithTimeout(b.Context(), time.Second)
 		record, err := sub.Next(ctx)
@@ -198,5 +206,225 @@ func BenchmarkEventAcceptanceAppendDelivery(b *testing.B) {
 		b.Fatal("cleanup", d)
 	}
 	b.ReportMetric(float64(sampledPeak), "sampled-queue-max-B")
+	b.ReportMetric(float64(tasksBefore), "process-tasks-active")
+	b.ReportMetric(float64(runtime.NumGoroutine()), "process-tasks-hub-closed")
+	b.ReportMetric(float64(b.N), "fixture-events")
+	b.ReportMetric(float64(fixtureBytes), "fixture-envelope-B")
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "events/s")
+	acceptanceDistribution(b, appendSamples, "append")
 	acceptanceDistribution(b, samples, "append-return-dequeue")
+}
+
+func BenchmarkEventAcceptanceReopenValidation(b *testing.B) {
+	for _, fixture := range []struct {
+		name        string
+		boxes, rows int
+	}{
+		{"empty", 0, 0}, {"queue-count-sized", 1, ev.MaxQueueEvents}, {"mixed", 2, ev.MaxTurnEvents},
+	} {
+		b.Run(fixture.name, func(b *testing.B) {
+			o, _ := acceptanceBenchmarkOwner(b)
+			for box := 0; box < fixture.boxes; box++ {
+				lease, err := o.AcquireEventObservation(b.Context(), fmt.Sprintf("%032x", box+2))
+				if err != nil {
+					b.Fatal(err)
+				}
+				for seq := 1; seq <= fixture.rows; seq++ {
+					if _, err := o.ObserveEvent(b.Context(), lease, uint64(seq), ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			var rows, bytes int
+			if err := o.database.db.QueryRowContext(b.Context(), "SELECT count(*),coalesce(sum(length(envelope)),0) FROM tc_event_journal").Scan(&rows, &bytes); err != nil {
+				b.Fatal(err)
+			}
+			backup, err := o.database.CreateBackup(b.Context(), filepath.Join(b.TempDir(), "baseline.sqlite"), SchemaMigrations())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := o.Close(b.Context()); err != nil {
+				b.Fatal(err)
+			}
+			acceptanceBenchmarkProfile(b, "application-cold reopen; identical verified baseline per iteration; OS cache warm")
+			samples := make([]time.Duration, 0, min(b.N, 1024))
+			var tasksPeak int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				path := filepath.Join(b.TempDir(), "reopen.sqlite")
+				if err := RestoreBackupToNew(b.Context(), backup, path, SchemaMigrations()); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				start := time.Now()
+				reopened, err := OpenLifecycleOwner(b.Context(), Config{Path: path}, SchemaMigrations())
+				if err != nil {
+					b.Fatal(err)
+				}
+				h, err := reopened.NewEventHub(b.Context(), eventTenant)
+				if err != nil {
+					reopened.Close(context.Background())
+					b.Fatal(err)
+				}
+				elapsed := time.Since(start)
+				b.StopTimer()
+				if len(samples) < cap(samples) {
+					samples = append(samples, elapsed)
+				}
+				tasksPeak = max(tasksPeak, runtime.NumGoroutine())
+				if err := reopened.Close(b.Context()); err != nil {
+					b.Fatal(err)
+				}
+				if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+					b.Fatal("reopen cleanup", d)
+				}
+				b.StartTimer()
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(rows), "fixture-events")
+			b.ReportMetric(float64(bytes), "fixture-envelope-B")
+			b.ReportMetric(float64(tasksPeak), "sampled-process-tasks-max")
+			acceptanceDistribution(b, samples, "reopen-validate")
+		})
+	}
+}
+
+// Request one terminal empty replay after a finite suffix. Its arrival proves
+// preceding batches have been enqueued, without sampling a moving queue or
+// changing production limits. No consumer drains until measurement finishes.
+type acceptanceQueueProbe struct {
+	*LifecycleOwner
+	settled chan string
+}
+
+func (j *acceptanceQueueProbe) Replay(ctx context.Context, cap ev.ReadCapability, cursor string, limit int) (ev.ReplayPage, error) {
+	page, err := j.LifecycleOwner.Replay(ctx, cap, cursor, limit)
+	if err == nil && limit > 0 {
+		if len(page.Records) > 0 {
+			page.Complete = false
+		} else {
+			_, _, box, scopeErr := cap.Scope()
+			if scopeErr != nil {
+				return ev.ReplayPage{}, scopeErr
+			}
+			select {
+			case j.settled <- box:
+			default:
+			}
+		}
+	}
+	return page, err
+}
+
+func BenchmarkEventAcceptanceQueueOccupancy(b *testing.B) {
+	for _, fixture := range []struct {
+		name        string
+		boxes, rows int
+	}{{"empty", 1, 0}, {"boundary", 1, ev.MaxQueueEvents}, {"mixed", 2, ev.MaxTurnEvents}} {
+		b.Run(fixture.name, func(b *testing.B) {
+			o, original := acceptanceBenchmarkOwner(b)
+			if err := original.Close(b.Context()); err != nil {
+				b.Fatal(err)
+			}
+			caps := make([]ev.ReadCapability, fixture.boxes)
+			cursors := make([]string, fixture.boxes)
+			wantBytes := 0
+			for box := 0; box < fixture.boxes; box++ {
+				id := fmt.Sprintf("%032x", box+2)
+				lease, err := o.AcquireEventObservation(b.Context(), id)
+				if err != nil {
+					b.Fatal(err)
+				}
+				caps[box], err = o.EventReadCapability(b.Context(), "box", id, time.Time{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				page, err := o.Replay(b.Context(), caps[box], "", 0)
+				if err != nil {
+					b.Fatal(err)
+				}
+				cursors[box] = page.Barrier
+				for seq := 1; seq <= fixture.rows; seq++ {
+					if _, err := o.ObserveEvent(b.Context(), lease, uint64(seq), ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}}); err != nil {
+						b.Fatal(err)
+					}
+				}
+				cursor := cursors[box]
+				for {
+					page, err := o.Replay(b.Context(), caps[box], cursor, ev.MaxTurnEvents)
+					if err != nil {
+						b.Fatal(err)
+					}
+					for _, r := range page.Records {
+						wantBytes += r.FrameSize()
+						cursor = r.Cursor
+					}
+					if page.Complete {
+						break
+					}
+				}
+			}
+			acceptanceBenchmarkProfile(b, "warm finite SQLite replay to undrained queues; terminal empty-read checkpoint")
+			var taskPeak int
+			var queuePeak uint64
+			samples := make([]time.Duration, 0, min(b.N, 1024))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctx, cancel := context.WithTimeout(b.Context(), time.Second)
+				probe := &acceptanceQueueProbe{LifecycleOwner: o, settled: make(chan string, fixture.boxes)}
+				h, err := ev.NewService(ctx, probe)
+				if err != nil {
+					cancel()
+					b.Fatal(err)
+				}
+				start := time.Now()
+				for box, cap := range caps {
+					if _, err := h.Subscribe(ctx, cap, cursors[box]); err != nil {
+						cancel()
+						h.Close(context.Background())
+						b.Fatal(err)
+					}
+				}
+				seen := make(map[string]bool)
+				for len(seen) < fixture.boxes {
+					select {
+					case box := <-probe.settled:
+						seen[box] = true
+					case <-ctx.Done():
+						cancel()
+						h.Close(context.Background())
+						b.Fatal("queue checkpoint timeout")
+					}
+				}
+				d := h.Diagnostics()
+				if d.Replayed != uint64(fixture.boxes*fixture.rows) || d.QueuedBytes != uint64(wantBytes) || d.SlowDisconnects != 0 {
+					cancel()
+					h.Close(context.Background())
+					b.Fatal("finite queue accounting", d, wantBytes)
+				}
+				queuePeak = max(queuePeak, d.QueuedBytes)
+				taskPeak = max(taskPeak, runtime.NumGoroutine())
+				if len(samples) < cap(samples) {
+					samples = append(samples, time.Since(start))
+				}
+				if err := h.Close(b.Context()); err != nil {
+					cancel()
+					b.Fatal(err)
+				}
+				cancel()
+				if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+					b.Fatal("queue ownership cleanup", d)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(queuePeak), "queue-peak-B")
+			b.ReportMetric(float64(fixture.rows*fixture.boxes), "fixture-events")
+			b.ReportMetric(float64(wantBytes), "fixture-frame-B")
+			b.ReportMetric(float64(taskPeak), "sampled-process-tasks-max")
+			acceptanceDistribution(b, samples, "subscribe-enqueue")
+		})
+	}
 }
