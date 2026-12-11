@@ -8,6 +8,7 @@ outside this checkpoint. The full F1 disposition remains open.
 | --- | --- |
 | Queue and subscriber admission | Exact and +1 assertions cover 128 events, 128 KiB per queue, 2 MiB global, and stream/global subscriber limits of 8/64. A separate reader continues to make progress after rejection. |
 | Lifecycle and SSE | Concurrent publication, cancellation, unsubscribe, revocation and shutdown join dispatch and release recorded queue charges. Finite writer fixtures cover cancel, revoke, close, restore, error and panic. A bounded SQLite fixture verifies ordered SSE reconnect replay. |
+| Private socket backpressure | A single kernel-backed Unix stream connection per case reaches an observable partial prefill timeout. The actual SSE handler then encounters a socket deadline under natural expiry, request cancellation and owner close; an independent box commits and delivers before that write returns. Handler/reader joins and zero remaining subscriber/queue/shutdown counters are asserted. |
 | Real SQLite restart | Scoped replay preserves cursor and envelope bytes, box isolation and the retained import receipt. Old capabilities are revoked. |
 | Post-frame process interruption | A real helper emits one committed synthetic observation through the SSE handler. After observing the complete frame, the parent kills and reaps only that child before advancing its checkpoint. Reopen preserves the frame bytes and cursor; acknowledging it advances to the restart invalidation, then an empty suffix, with no retained subscriber or queue charges. |
 | Audit and rollback | Synthetic metadata is absent from emitted events, diagnostics expose counters, and a rejected transaction leaves owner and journal state unchanged. |
@@ -103,12 +104,78 @@ local storage, not a kernel crash, power-loss durability or socket saturation.
 The child pipe writer uses the process deadline rather than implementing network
 write deadlines; the reopened HTTP checks use loopback only.
 
+## Private socket backpressure evidence
+
+`TestEventSlowConsumerSocket` in
+`next/backend/internal/adapters/sse/slow_consumer_test.go` adds the missing
+kernel-backed transport evidence for D6 and the F1 slow-consumer/lifecycle
+families. It reuses the real SQLite owner, synthetic leases/reports, scoped
+barriers, exact frame encoder, finite acceptance sink and handler-join helper.
+Only that test file and this review changed; no lifecycle test, runtime,
+workflow or dependency changes were needed.
+
+Each of the three serial cases (`deadline`, `cancel`, `close`) uses one private
+Unix stream connection under a temporary directory. Its listener closes after
+accept; no network interface or external service is involved. The fixture asks
+for 1 KiB send/receive buffers, but does not assume the kernel honors those sizes
+exactly. A reader acknowledges readiness and waits on a channel gate. One fixed
+32 KiB synthetic seed write with a 100 ms deadline must return a partial write
+and `os.ErrDeadlineExceeded`. All observed runs accepted 4,480 bytes. There is no
+prefill retry loop, event padding, traffic generator or resource exhaustion test.
+
+Two ordinary SQLite observations leave one frame in flight and exactly the second
+frame's canonical byte charge queued. With the socket reader still gated, another
+box commits one observation and the actual handler delivers its byte-identical
+frame to the existing finite in-memory sink. The socket write must still be
+outstanding after that progress. Its eventual result must be one zero-byte write
+with `os.ErrDeadlineExceeded` and `net.Error.Timeout()`, with no subsequent reset
+write. Natural expiry uses the handler's unchanged five-second deadline;
+cancellation and owner close exercise its deadline-interruption callback. Owner
+close must succeed within a one-second context, so waiting for normal frame
+expiry cannot satisfy that case. The twelve-second request watchdog cannot
+account for the deadline/close outcomes.
+
+Before opening the read gate, the handler must join and diagnostics must report
+zero active subscribers, queued bytes and unfinished shutdown tasks, with no
+queue-overflow disconnect. Hub close also joins writer ownership and checks the
+zero counters again. Only then does the reader drain and compare the accepted
+seed bytes and join. Cleanup closes both endpoints and releases the gate on
+failure. Socket errors and channel handshakes are the oracles, not sleep-based
+assumptions about a stalled writer.
+
+Local verification used WSL2/Linux amd64, Go 1.27.1, GCC 15.2.0 and private tmpfs
+temporary storage. Ten uncached repetitions passed all 30 cases in 53.731 seconds;
+the separate race run passed all three cases in 7.996 seconds (Go package times).
+From `next/backend`, use the Go/GCC and offline environment exports in the
+preceding section, with this temporary-directory setup and these exact commands:
+
+```sh
+fixture_tmp=$(mktemp -d /tmp/pi11-socket.XXXXXX)
+trap 'rmdir "$fixture_tmp"' EXIT
+export TMPDIR="$fixture_tmp"
+gofmt -w internal/adapters/sse/slow_consumer_test.go
+go test ./internal/adapters/sse -run '^TestEventSlowConsumerSocket$' -count=10 -timeout=180s
+go test ./internal/adapters/sse -run '^TestEventSlowConsumerSocket$' -race -count=1 -timeout=180s
+```
+
+Repository-root checks passed: `PYTHONDONTWRITEBYTECODE=1 python3
+scripts/check_architecture_docs.py` checked 114 documents; `git diff --check`
+reported no whitespace errors. The changed Go file is gofmt-clean.
+
+The fixture runs on Linux and explicitly skips other operating systems. Body
+writes and deadlines go directly to the real socket; HTTP headers and flush are
+inert in this test adapter. It therefore establishes local kernel backpressure
+and handler ownership cleanup, not TCP window behavior, net/http server buffering,
+proxy behavior or a production transport SLA. Queue-limit and reconnect evidence
+remain supplied by the existing controlled fixtures. No broad test matrix,
+benchmark, fuzz run, commit, push or live CI is part of this follow-up.
+
 ## Open acceptance evidence
 
 Exact internal commit-to-enqueue and commit-to-write timestamps and a complete
-timer inventory need direct instrumentation. The backpressure evidence uses
-finite local fixtures and controlled writers. Real socket saturation remains
-unverified. The post-frame process test above closes only that named recovery
-gap; all other open F1 evidence remains open, and full F1 acceptance is not
-claimed. Physical behavior and power-loss durability are outside the software
-milestone.
+timer ownership inventory need direct instrumentation and remain explicitly open.
+The private socket test closes only the bounded local kernel-backpressure gap;
+it does not replace queue-limit evidence or prove complete timer release. The
+post-frame process test closes only its named recovery gap. All other open F1
+evidence remains open, and full F1 acceptance is not claimed. Physical behavior
+and power-loss durability are outside the software milestone.

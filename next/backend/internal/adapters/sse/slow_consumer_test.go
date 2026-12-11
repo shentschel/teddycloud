@@ -2,12 +2,17 @@ package sse
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -17,7 +22,8 @@ import (
 )
 
 // A cooperative finite fixture pauses exactly one write. It neither fills a
-// socket nor attempts queue overflow; real socket/resource saturation is a gap.
+// socket nor attempts queue overflow; the private socket fixture below covers
+// kernel-backed backpressure separately.
 type acceptancePausedWriter struct {
 	header      http.Header
 	entered     chan struct{}
@@ -26,6 +32,209 @@ type acceptancePausedWriter struct {
 	frames      chan string
 	first       sync.Once
 	interrupt   sync.Once
+}
+
+// Only body writes and deadlines are forwarded to the private kernel socket.
+// HTTP headers/flush are inert: this tests the actual handler's transport
+// ownership, not net/http buffering, TCP windows, or production HTTP framing.
+type acceptanceSocketWriter struct {
+	conn    *net.UnixConn
+	header  http.Header
+	entered chan struct{}
+	result  chan acceptanceSocketResult
+	first   sync.Once
+	writes  int // Read only after the handler has joined.
+}
+
+type acceptanceSocketResult struct {
+	n   int
+	err error
+}
+
+func (w *acceptanceSocketWriter) Header() http.Header { return w.header }
+func (*acceptanceSocketWriter) WriteHeader(int)       {}
+func (*acceptanceSocketWriter) Flush()                {}
+func (w *acceptanceSocketWriter) SetWriteDeadline(deadline time.Time) error {
+	return w.conn.SetWriteDeadline(deadline)
+}
+func (w *acceptanceSocketWriter) Write(p []byte) (int, error) {
+	w.writes++
+	w.first.Do(func() { close(w.entered) })
+	n, err := w.conn.Write(p)
+	select {
+	case w.result <- acceptanceSocketResult{n: n, err: err}:
+	default:
+	}
+	return n, err
+}
+
+func acceptancePrivateSocket(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+	t.Helper()
+	address := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "stream"), Net: "unix"}
+	listener, err := net.ListenUnix("unix", address)
+	if err != nil {
+		t.Fatal("private socket listen failed")
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal("private socket accept deadline failed")
+	}
+	connection, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "unix", address.Name)
+	if err != nil {
+		t.Fatal("private socket connect failed")
+	}
+	writer := connection.(*net.UnixConn)
+	t.Cleanup(func() { _ = writer.Close() })
+	reader, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal("private socket accept failed")
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	if writer.SetWriteBuffer(1024) != nil || reader.SetReadBuffer(1024) != nil {
+		t.Fatal("private socket buffer configuration failed")
+	}
+	return writer, reader
+}
+
+func TestEventSlowConsumerSocket(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("private Unix socket buffer evidence is Linux-specific")
+	}
+	for _, action := range []string{"deadline", "cancel", "close"} {
+		t.Run(action, func(t *testing.T) {
+			o, h := owner(t, tenantA)
+			slowLease, healthyLease := lease(t, o, boxA), lease(t, o, boxB)
+			cap := scope(t, o, "box", boxA)
+			start := barrier(t, o, cap)
+			// Two ordinary records: one in flight and one charged to the queue.
+			report(t, o, slowLease, 1, "stopped")
+			report(t, o, slowLease, 2, "stopped")
+			page, err := o.Replay(t.Context(), cap, start, 2)
+			if err != nil || len(page.Records) != 2 {
+				t.Fatal("finite socket journal fixture failed")
+			}
+			writer, reader := acceptancePrivateSocket(t)
+			gate, ready, readerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(gate) })
+			// One fixed 32 KiB prefill attempt, not a producer/traffic loop.
+			// The kernel may round buffer sizes; require a real partial timeout
+			// rather than assuming that a requested buffer size took effect.
+			seed := bytes.Repeat([]byte("."), 32*1024)
+			var prefilled int
+			var readErr error
+			var same bool
+			go func() {
+				defer close(readerDone)
+				close(ready)
+				<-gate
+				if readErr = reader.SetReadDeadline(time.Now().Add(time.Second)); readErr != nil {
+					return
+				}
+				got := make([]byte, prefilled)
+				_, readErr = io.ReadFull(reader, got)
+				same = bytes.Equal(got, seed[:prefilled])
+			}()
+			t.Cleanup(func() {
+				resume()
+				_ = reader.Close()
+				waitForHandler(t, readerDone, time.Second)
+			})
+			<-ready
+			if err := writer.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatal("prefill deadline failed")
+			}
+			prefilled, err = writer.Write(seed)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || prefilled <= 0 || prefilled >= len(seed) {
+				t.Fatal("bounded prefill did not encounter kernel backpressure")
+			}
+			w := &acceptanceSocketWriter{conn: writer, header: make(http.Header), entered: make(chan struct{}), result: make(chan acceptanceSocketResult, 1)}
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			done := make(chan struct{})
+			r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			r.Header.Set("Last-Event-ID", start)
+			go func() { defer close(done); NewHandler(h, fixed(cap)).ServeHTTP(w, r) }()
+			t.Cleanup(func() {
+				cancel()
+				_ = writer.Close()
+				waitForHandler(t, done, time.Second)
+			})
+			select {
+			case <-w.entered:
+			case <-ctx.Done():
+				t.Fatal("handler did not reach socket write")
+			}
+			if d := h.Diagnostics(); d.ActiveSubscribers != 1 || d.QueuedBytes != uint64(page.Records[1].FrameSize()) || d.SlowDisconnects != 0 {
+				t.Fatal("socket fixture did not retain exactly one queued frame", d)
+			}
+			// A second box commits and the actual handler delivers its exact
+			// frame to a finite independent sink while the socket read gate stays shut.
+			healthy := scope(t, o, "box", boxB)
+			checkpoint := barrier(t, o, healthy)
+			report(t, o, healthyLease, 1, "stopped")
+			healthyPage, err := o.Replay(t.Context(), healthy, checkpoint, 1)
+			if err != nil || len(healthyPage.Records) != 1 {
+				t.Fatal("independent producer did not progress")
+			}
+			frame, err := eventFrame(healthyPage.Records[0])
+			if err != nil {
+				t.Fatal("independent frame encoding failed")
+			}
+			healthyCtx, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			sink := &acceptanceBenchmarkWriter{header: make(http.Header), want: [][]byte{frame}, cancel: stop}
+			healthyRequest := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(healthyCtx)
+			healthyRequest.Header.Set("Last-Event-ID", checkpoint)
+			NewHandler(h, fixed(healthy)).ServeHTTP(sink, healthyRequest)
+			if sink.failure != nil || sink.count != 1 {
+				t.Fatal("independent handler did not deliver the committed frame")
+			}
+			select {
+			case <-w.result:
+				t.Fatal("socket write ended before independent reader progress")
+			default:
+			}
+			switch action {
+			case "cancel":
+				cancel()
+			case "close":
+				closeCtx, stopClose := context.WithTimeout(t.Context(), time.Second)
+				defer stopClose()
+				if err := o.Close(closeCtx); err != nil {
+					t.Fatal("owner failed to join socket writer")
+				}
+			}
+			limit := time.Second
+			if action == "deadline" {
+				limit += ev.OperationTimeout
+			}
+			waitForHandler(t, done, limit)
+			result := <-w.result
+			var networkError net.Error
+			if result.n != 0 || !errors.Is(result.err, os.ErrDeadlineExceeded) || !errors.As(result.err, &networkError) || !networkError.Timeout() || w.writes != 1 {
+				t.Fatal("expected one kernel-timed-out frame attempt with no reset or completed bytes")
+			}
+			if action != "cancel" && ctx.Err() != nil {
+				t.Fatal("request watchdog masked transport deadline or owner shutdown")
+			}
+			if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 || d.SlowDisconnects != 0 {
+				t.Fatal("socket handler retained ownership", d)
+			}
+			if err := h.Close(t.Context()); err != nil {
+				t.Fatal("socket writer ownership did not join")
+			}
+			if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+				t.Fatal("socket shutdown retained ownership", d)
+			}
+			// Only now release the synchronized reader; verify the finite seed
+			// bytes actually crossed the kernel socket and join the reader.
+			resume()
+			waitForHandler(t, readerDone, 2*time.Second)
+			if readErr != nil || !same {
+				t.Fatal("private socket seed did not drain intact")
+			}
+			t.Logf("prefill=%d/%d B; queued frame released; independent frame delivered; socket timeout and handler/reader joins observed", prefilled, len(seed))
+		})
+	}
 }
 
 type acceptanceEndingWriter struct {
