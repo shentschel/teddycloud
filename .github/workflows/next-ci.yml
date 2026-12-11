@@ -129,15 +129,17 @@ jobs:
 
       - name: Run ordinary SQLite repetition shards
         working-directory: next
-        # These selectors are a disjoint partition: the first shard owns every
-        # Supersession test except the two D2l repetition exceptions; the second
-        # owns every non-Supersession test except the two PI-10 one-shot workloads.
-        # All ordinary tests, including lightweight T tests, retain tenfold
-        # coverage; each package invocation keeps the unchanged 20m limit.
-        # The application N+1 service test joins with its own package selector.
+        # Keep the Supersession shard and its two D2l exceptions unchanged.
+        # Split the non-Supersession lane into a selector and its complement.
+        # Focused Linux timings weight Assignment history and Library capacity;
+        # grouping these with Registration balances the estimated cost (~51/49).
+        # The complement also retains examples and fuzz seeds. Both groups keep
+        # the PI-10 one-shot exclusions, ten repetitions and the 20m timeout.
+        # The application N+1 service test keeps its own package selector.
         run: |
           go test -timeout=20m -count=10 -run '^TestSupersession' -skip '^TestSupersessionSQLiteCombinedWriter(Observations|Events)$' ./backend/internal/adapters/sqlite
-          go test -timeout=20m -count=10 -skip '^TestSupersession|^TestLibrary(ProfileGate|Milestone)$' ./backend/internal/adapters/sqlite
+          go test -timeout=20m -count=10 -run '^Test(Assignment|Library|Registration)' -skip '^TestSupersession|^TestLibrary(ProfileGate|Milestone)$' ./backend/internal/adapters/sqlite
+          go test -timeout=20m -count=10 -skip '^TestSupersession|^TestLibrary(ProfileGate|Milestone)$|^Test(Assignment|Library|Registration)' ./backend/internal/adapters/sqlite
           go test -timeout=20m -count=10 -run '^TestLibraryNoNPlusOne.*$' ./backend/internal/application/library
 
   sqlite-library-race:
@@ -228,11 +230,16 @@ jobs:
 
       - name: Run focused persistence and domain race evidence
         working-directory: next
-        # Isolate only the four accounting-boundary fixtures run above without
-        # race and the TestLibrary family assigned to the matrix/non-race lanes.
-        # Every non-Library SQLite test and other package stays here;
-        # -count=1 forces an uncached pass with the original package timeout.
-        run: go test -count=1 -timeout=25m -race -skip '^(TestSupersessionSQLiteCombined(WriterBytes|WriterObservations|WriterEvents|RegisterContentBytes)|TestLibrary.*)$' ./backend/internal/adapters/sqlite ./backend/internal/architecture ./backend/internal/domain/tag ./backend/internal/domain/content ./backend/internal/application/tagregistry ./backend/internal/testutil/taffixture ./backend/internal/adapters/contentfs
+        # Preserve the four accounting-boundary and TestLibrary exclusions.
+        # Focused race timings identify Assignment history as the largest sampled
+        # cost; Assignment plus Registration balances its complement (~48/52).
+        # The disjoint SQLite groups retain every prior test/example/fuzz seed.
+        # Other packages keep their original selectors in a separate invocation.
+        # All invocations retain -race, -count=1 and the 25m package timeout.
+        run: |
+          go test -count=1 -timeout=25m -race -run '^Test(Assignment|Registration)' -skip '^(TestSupersessionSQLiteCombined(WriterBytes|WriterObservations|WriterEvents|RegisterContentBytes)|TestLibrary.*)$' ./backend/internal/adapters/sqlite
+          go test -count=1 -timeout=25m -race -skip '^(TestSupersessionSQLiteCombined(WriterBytes|WriterObservations|WriterEvents|RegisterContentBytes)|TestLibrary.*)$|^Test(Assignment|Registration)' ./backend/internal/adapters/sqlite
+          go test -count=1 -timeout=25m -race -skip '^(TestSupersessionSQLiteCombined(WriterBytes|WriterObservations|WriterEvents|RegisterContentBytes)|TestLibrary.*)$' ./backend/internal/architecture ./backend/internal/domain/tag ./backend/internal/domain/content ./backend/internal/application/tagregistry ./backend/internal/testutil/taffixture ./backend/internal/adapters/contentfs
 
       - name: Require qualified Linux blob filesystem and repetition
         working-directory: next
