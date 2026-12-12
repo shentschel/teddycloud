@@ -3,7 +3,8 @@
 The PI-11/T test checkpoint covers internal event delivery through real SQLite,
 the Event Hub, and the HTTP SSE handler. The original checkpoint was test-only;
 the separately authorized follow-up below adds inert-by-default internal evidence
-instrumentation. Workflows are unchanged. The full F1 disposition remains open.
+instrumentation. The final sections record separately authorized writer and
+hub callback cleanup repairs. Workflows are unchanged; full F1 remains open.
 
 | Evidence | Observed result |
 | --- | --- |
@@ -206,8 +207,7 @@ Only monotonic `time.Time` values and fixed resource-class counters are retained
 There are no event/box identifiers, cursors, payloads, global mutable switches,
 external observer callbacks, telemetry, I/O or observer locks. Timestamp/counter
 operations allocate zero bytes in the recorder test. Optional context/callback
-wrappers have operation-bounded lifetimes. No transport or cancellation policy
-is changed. The new exported names are confined to the Go `internal` application
+wrappers have operation-bounded lifetimes. That evidence-only checkpoint changed no transport or cancellation policy. The new exported names are confined to the Go `internal` application
 package for adapter/test composition; they are not public product APIs.
 
 The actual observation sites are:
@@ -297,14 +297,14 @@ positive class behind a negative one.
 | --- | --- | --- |
 | Hub lifetime context, dispatcher task and one-second ticker | Context cancellation or parent termination; ticker `Stop` precedes `h.done`; dispatch and admitted writers are joined by `Close`. `TestEventEvidenceLifecycleBalance` exercises normal, idle, cancellation, revoke, expiry, shutdown and replay error. | Balanced in bounded fixtures. |
 | Subscription `NextFrame` idle timer | Deferred `Stop` on record, heartbeat, cancellation, expiry and error returns. | Balanced in lifecycle fixtures; callers must finish their reads. |
-| Capability cancellation/expiry contexts | Existing cancel functions are counted exactly once; authority watcher removal or callback completion releases its hook. SQLite replay and reconciliation bindings are included. | Balanced after explicit fixture joins; transferred revoke hook is not joined by hub shutdown, below. |
-| Subscription context `AfterFunc` | `stopWatch` prevents execution or the callback eventually returns. | Stop returning false is not a join; no unconditional shutdown guarantee. |
-| Dispatch replay one-second deadline and service-cancellation hook | Existing `cancel` after Replay stops the deadline. The hook remains owned until stop succeeds or callback returns. | Replay success/error/cancellation paths exercised; service does not join a running hook. |
+| Capability cancellation/expiry contexts | Existing cancel functions are counted exactly once; authority watcher removal or callback completion releases its hook. SQLite replay and reconciliation bindings are included. | Hub-owned transferred hooks are now joined by the combined repair below; independent caller bindings retain their own scope. |
+| Subscription context `AfterFunc` | `stopWatch` prevents execution or the callback eventually returns. | Stop remains nonblocking; the hub finalizer now joins the separately retained callback ownership. |
+| Dispatch replay one-second deadline and service-cancellation hook | Existing `cancel` after Replay stops the deadline. The hook remains owned until stop succeeds or callback returns. | Dispatch and nested capability-binding hooks now join before successful hub Close. |
 | Reconciliation five-second deadline and capability binding | Deferred cancel/unbind on synchronous success, cancellation, revoke and reader error. | Balanced in `TestEventEvidenceReconcileBalance`; concurrent reconciliation versus shutdown remains unverified. |
 | SQLite event-operation deadline, transaction connection-cleanup deadline and observation-error readback deadline | Existing deferred cancels, including `WithoutCancel` readback. `TestEventEvidenceOperationBalance` covers success, stale-report rollback, invalid/canceled/revoked replay and owner close. | Balanced; rollback emits no commit marker. |
 | Hub and SQLite owner shutdown deadlines | Existing five-second scopes are canceled on return; owner-close instrumentation follows its recorder even though its context starts from Background. | Balanced in owner-close and finite writer fixtures. |
 | SSE admitted writer task, per-write scope and cancellation hook | Existing release and writer wait group; callback completion is observed before its existing join channel closes, including errors and panic. | Balanced at write return; logical scope balance does not prove a transport deadline was cleared. |
-| SSE response-controller deadline | Installed before each write; cleared on normal completion and the tested panic path. | Error/check-error exits retain a future deadline in the controller fixture; release by an outer server is not established. |
+| SSE response-controller deadline | Installed before each write; cleanup now attempts clearing on every exit after stopping/joining the interrupt hook. | Writer-only repair below closes the missed-cleanup finding; clear failures remain explicit failures, not proof of physical release. |
 | Lifecycle gate / caller and fixture scopes | Gate uses context/channel waits, not an additional timer. Caller-owned admission/reconciliation, DB-internal tasks and test watchdogs are not hub writer ownership. Test contexts, poll tickers, channels and handler workers have explicit cancellation/stops/joins. | Not a claim that arbitrary concurrent caller operations or runtime-internal timers are joined by `Service.Close`. |
 
 `TestEventLifecycleFiniteWriterCleanup` reuses its finite writer for cancel,
@@ -314,45 +314,25 @@ completion and then asserts every acquired/released count, plus existing zero
 queue/subscriber/shutdown diagnostics. The restored owner remains a separate
 fixture; the recorded balance belongs to the original owner. This establishes
 eventual fixture cleanup, not zero ownership at the instant `Close` returns.
-The socket fixture in the same file is unchanged.
+The socket fixture in the same file is unchanged. The combined repair below adds
+a direct post-Close oracle without a fixture drain.
 
-### Concrete blockers and acceptance mapping
+### Evidence checkpoint and current acceptance mapping
 
-`TestEventEvidenceShutdownOutstandingRevoke` deterministically holds one
-already-dispatched capability callback outside all production locks. While that
-callback is still pending, the real hub `Close` succeeds and diagnostics report
-zero subscribers, queued bytes and unfinished shutdown tasks. The recorder
-correctly reports one outstanding capability hook. Only releasing the test's
-scheduler gate and joining Revoke makes the balance zero. The test passes by
-asserting this current defect; a green characterization test is not a green
-shutdown acceptance result.
+At base 5042ea5f, the former
+`TestEventEvidenceShutdownOutstandingRevoke` proved that successful Close could
+precede a transferred callback. The combined repair below replaces it with
+`TestEventEvidenceShutdownRevokeJoin`: the same held callback now requires
+incomplete shutdown until its actual completion. The earlier failed writer-clear
+characterization is likewise replaced by positive cleanup/error assertions.
 
-`TestEventEvidenceAfterFuncOwnership` separately proves that stopping an
-already-started hook does not release ownership before callback completion.
-`TestEventEvidenceWriteExit` checks the controller's actual stored deadline:
-normal/panic cleanup clears it, whereas write/check errors leave a future
-deadline installed. Its normal, cancel, error, check-error and panic paths all
-balance logical write scopes/hooks. No actual network timer leak is inferred
-from this finite controller; complete timer release is still unproven.
-
-| Requirement | Result of this follow-up |
+| Requirement | Current scoped disposition |
 | --- | --- |
-| D8 / plan T direct commit-to-enqueue and commit-to-write distributions | Measured for the three stated same-event profiles, with counts, ordered monotonic observations and full-frame correspondence. Prior Append-return/dequeue figures remain separately labeled proxies. |
-| D6 / plan T ownership inventory and bounded cleanup evidence | Inventory and per-class accounting added; normal and cancellation/revoke/shutdown/error fixtures have explicit bounded cleanup. |
-| F1 zero remaining owned tasks/timers/queues/subscribers on successful shutdown | **Open / blocked.** A successful hub Close can precede a transferred revoke callback. Pending AfterFunc callbacks and error-path transport deadlines also prevent an unconditional zero-ownership claim. |
-| Full F1 | **Not accepted.** No new claim replaces the published socket/process results or fills unmeasured cold/stalled same-event latency and concurrent caller-scope limits. |
-
-Necessary scope expansion is behavioral authorization, not a request for new
-file paths: join transferred capability/subscription/replay callbacks without
-waiting under the hub/authority lock, preserve the existing shutdown bound and
-report incomplete shutdown if work remains; define and release SSE deadline
-ownership on all exits. Proposed implementation paths are
-`eventhub/service.go`, `subscription.go`, `capability.go` and
-`sse/handler.go`, with the already allowed lifecycle/evidence tests and this
-review. Admission/reconciliation ownership must be resolved explicitly before
-claiming coverage of concurrent caller scopes; `eventhub/reconcile.go` is
-already in the allowlist. No such runtime repair has been made under the
-evidence-only authorization.
+| D8 / plan T direct commit-to-enqueue and commit-to-write distributions | Historical same-event measurements above are retained with their source checkpoint and profiles; no benchmark was rerun for the repair. |
+| D6 / plan T ownership inventory and bounded cleanup evidence | Inventory covers server-owned versus caller-owned scopes. New tests assert immediate post-Close balances for admitted work, with no fixture drain. |
+| F1 hub-owned callbacks/ticker/writers/queues/subscriptions on successful shutdown | Scoped gap repaired by callback ownership and the dispatcher completion fence; canceled/expired calls fail while work remains, and retry succeeds only after completion. |
+| Writer deadline cleanup | Post-hook clearing is attempted after every successful installation. A refused clear remains an explicit failure/unconfirmed deadline, never asserted as physical release. |
+| Full F1 | Not accepted beyond the stated scope; independent caller operations, unmeasured latency profiles and physical/transport limitations remain. |
 
 ### Verification and reproduction
 
@@ -408,10 +388,206 @@ differs from the owner. WSL Git cannot resolve the existing Windows-absolute
 worktree metadata; that initial command failed without altering metadata.
 The Windows Git check is the authoritative whitespace result.
 
+
+## Writer deadline ownership repair
+
+This separately authorized runtime repair starts from clean
+`5042ea5fa2dadae69372137dfa77d3a0ed6de4b0`. It changes only
+`next/backend/internal/adapters/sse/handler.go`,
+`next/backend/internal/adapters/sse/lifecycle_test.go`, and this review.
+
+After a successful deadline installation, `writeFrame` now always attempts
+`SetWriteDeadline(time.Time{})` in its existing deferred cleanup, after stopping
+or joining the cancellation hook. This covers successful writes, short writes,
+write/flush errors, rejected or canceled checks, request cancellation and
+unwinding a write/check panic. The hook cannot tighten the deadline after cleanup.
+The existing five-second operation deadline and callback join are unchanged.
+
+A primary error retains its original identity even when clearing also fails.
+If no primary error exists, a clear failure is returned. A write/check panic
+continues to propagate, including when clearing returns an error. Pre-canceled
+calls and failed installations still return before admitting a write or owning
+a successfully installed deadline. There is one cleanup attempt, no retry,
+extended timeout or new background work. If the controller rejects clearing,
+physical release cannot be guaranteed; the operation reports failure or
+propagates its original failure/panic, rather than claiming successful cleanup.
+
+`TestEventEvidenceWriteExit` replaces the earlier defect characterization with
+22 positive, bounded cases: eleven exits, each with successful and failed clear.
+It checks actual stored deadline state, exact primary-error precedence, panic
+identity, no write after check rejection, scope/hook balance, and completed
+cancellation-hook ownership at the instant clearing is attempted. The cancel
+case uses channels to force an already-started hook; watchdogs only bound failure.
+
+`TestEventWriterDeadlineClearFailureStopsHandler` uses real SQLite and the
+actual handler with two committed events. A controller rejecting the first
+event's cleanup must end the handler after exactly that complete frame, with
+no second event, reset or retry, and zero remaining queue/subscriber counters.
+The existing partial-write/replay and blocked-writer fixtures now additionally
+assert cleared deadline state after return; their finite bounds, natural
+five-second timeout, cancellation, revoke and shutdown behavior are preserved.
+The existing finite writer matrix remains unchanged and is included in validation.
+
+This writer-only checkpoint closes the missed deadline-cleanup finding for
+controllers that honor clearing, with explicit failure coverage when they do not.
+The combined repair below supplies the separately authorized callback join and
+an additional unconfirmed-deadline counter. Neither checkpoint claims full F1
+or physical transport release after a refused clear.
+
+The preserved writer-only runs passed ten uncached repetitions in 70.075 s and one race run in 13.560 s under WSL2/Linux amd64, Go 1.27.1/GCC 15.2.0 and private ext4 temporary storage. These are the completed package results from the writer repair before resuming the combined shutdown work; the matrix is not rerun here.
+
+Reproduce in `next/backend` with the Go 1.27.1/GCC 15.2 offline exports from
+the preceding reproduction section:
+
+```sh
+fixture_tmp=$(mktemp -d "$HOME/pi11-writer-tests.XXXXXX")
+trap 'rmdir "$fixture_tmp"' EXIT
+export TMPDIR="$fixture_tmp"
+gofmt -w internal/adapters/sse/handler.go internal/adapters/sse/lifecycle_test.go
+cases='^(TestEventEvidenceWriteExit|TestEventWriterDeadlineClearFailureStopsHandler|TestEventLifecyclePartialReplay|TestEventLifecycleBlockedWriter|TestEventLifecycleFiniteWriterCleanup)$'
+go test ./internal/adapters/sse -run "$cases" -count=10 -timeout=180s
+go test ./internal/adapters/sse -run "$cases" -race -count=1 -timeout=180s
+```
+
+At the repository root: `PYTHONDONTWRITEBYTECODE=1 python3
+scripts/check_architecture_docs.py`, followed by Windows Git
+`git -c safe.directory="$repo" diff --check`. The latter uses the existing
+Windows-created worktree metadata; no Git configuration is changed.
+
+
+## Combined hub callback and writer ownership repair
+
+This patch is based on `5042ea5fa2dadae69372137dfa77d3a0ed6de4b0`.
+It preserves the completed writer repair above and adds only the separately
+authorized hub callback repair. The exact changed paths are:
+
+| Path relative to `next/backend/internal`, except this review | Change |
+| --- | --- |
+| `application/eventhub/capability.go` | Private callback owner with a sealed registration gate and wait group; capability watchers retain ownership after transfer by Revoke until callback return. |
+| `application/eventhub/service.go` | Bind the service and admitted subscription contexts to that owner; join after dispatch and writers, outside the hub lock; prevent a late timed-out caller from restoring a stale unfinished count. |
+| `application/eventhub/subscription.go` | Document nonblocking unregister/stop under the existing lock; queue clearing and removal behavior are unchanged. |
+| `application/eventhub/evidence.go` | AfterFunc registration/completion follows the callback owner; add a separate deadline counter released only after a successful controller clear. |
+| `application/eventhub/lifecycle_test.go` | Replace the outstanding-revoke characterization with positive joins, bounded close errors and retry; cover owned AfterFuncs, nested replay binding, idempotent removal and sealing; require immediate balances without a post-close drain. |
+| `adapters/sse/handler.go` | Preserve unconditional post-join deadline cleanup and primary-error semantics; distinguish confirmed clear from logical writer-scope completion. |
+| `adapters/sse/lifecycle_test.go` | Preserve the verified writer cases; add real SQLite/hub/handler shutdown evidence for successful and rejected deadline clears. |
+| `docs/architecture/pi/pi-11-review.md` | Source correlation, combined acceptance disposition, ownership boundaries and exact verification results. |
+
+### Ownership and bounded shutdown
+
+Callback joining is active without an Evidence recorder; only measurements are
+opt-in. Only admitted subscription/service contexts carry the private owner. Their
+authority watches, subscription cancellation callbacks and dispatch interruption
+hooks acquire ownership before registration. Capability bindings made inside a
+dispatch Replay inherit the same owner, including the binding used by SQLite.
+Unregister and stop remain idempotent and nonblocking: a pending registration
+releases once; a transferred/running callback releases only after its body
+returns. No callback waits for itself or joins under the hub/authority lock.
+Evidence release precedes owner completion, so it is visible at the join fence.
+
+Shutdown still closes admission and subscriptions under the existing hub lock,
+cancels the service, and waits with the existing caller/five-second bound.
+The dispatch ticker stops on loop exit. Dispatch calls finish and cancel their
+operation deadline; writer ownership joins before the callback owner seals
+further registration and waits. The finalizer waits outside `h.mu`; it creates
+no waiter goroutine and retains no callback list. Only then are the final
+diagnostic state and `h.done` published. A canceled or expired Close while work
+remains returns `ErrShutdownIncomplete`, without abandoning ownership. A final
+retry can succeed after that work actually finishes. Concurrent Close callers
+share this completion fence. Normal stream errors and deadlines are unchanged.
+
+`TestEventEvidenceShutdownRevokeJoin` retains the original scheduler gate
+outside every production lock. It now requires canceled, already-expired and
+actively expiring Close calls to fail while the transferred callback is held.
+It checks repeated unregister/stop, concurrent successful Close callers and a
+final retry after releasing the gate. `TestEventEvidenceShutdownAfterFuncJoin`
+applies that same ownership oracle to subscription/dispatch AfterFunc registrations.
+`TestEventEvidenceShutdownReplayBindingJoin` additionally holds the revocation
+callback of a real capability Bind inside dispatch Replay: finishing Replay
+alone must not let shutdown succeed. The pending-callback test checks exact-once
+release and rejection after sealing. Existing concurrent writer-release coverage
+is included narrowly, without rerunning the complete earlier acceptance matrix.
+
+`TestEventEvidenceLifecycleBalance` now checks all resource classes immediately
+after successful Close, without the former fixture drain. Normal delivery, idle,
+cancel, revoke, expiry, shutdown and replay-error paths remain bounded.
+`TestEventEvidenceShutdownWriterOwnership` uses real SQLite and the actual
+handler/owner Close. Header and event deadlines are both confirmed cleared in
+its success case, with zero callbacks, ticker, writer, queue/subscriber counters
+and deadline ownership. In its clear-failure case, the same tasks join but one
+deadline remains explicitly unconfirmed; original failure behavior stops the
+handler. Neither a completed writer scope nor a successful hub Close is used to
+assert that an arbitrary response controller or outer server released transport
+resources after refusing a clear.
+
+### Scope boundary and remaining F1 limits
+
+The join covers hub-owned callbacks and admitted transport tasks. Caller-owned
+Close watchdogs, an independent initial Subscribe admission/Bind, a standalone
+Reconcile call and a standalone NextFrame caller remain synchronous caller
+scopes; they do not become hub-owned merely by sharing an evidence recorder.
+An admitted SSE writer owns its NextFrame idle timer until return and is joined,
+so that timer is covered in the transport path. The lifecycle gate itself uses
+context/channel waits rather than a new timer. Arbitrary external server,
+connection and Go-runtime timer internals are not counted as hub tasks.
+
+The two scoped defects are repaired: the callback counterexample no longer
+permits successful Close, and every successfully installed writer deadline is
+subject to post-hook cleanup with preserved failure/panic semantics. A rejected
+transport clear is explicitly a failure with unconfirmed deadline ownership,
+not a fabricated zero. Full F1 is still not claimed: concurrent independent
+caller scopes, unmeasured latency profiles and the previously stated physical/
+transport limitations remain outside this bounded patch.
+
+### Source correlation and verification
+
+The timing fixture sources `adapters/sqlite/event_benchmark_test.go` and
+`adapters/sse/benchmark_test.go` were last changed in base
+`5042ea5fa2dadae69372137dfa77d3a0ed6de4b0` and are unchanged by this patch.
+The successful Commit, enqueue and Write/Flush observation sites and the
+historical profiles above are retained. Those distributions describe the
+evidence checkpoint, not a new performance measurement of this runtime repair.
+The preserved writer matrix passed count=10 in 70.075 s and race count=1 in
+13.560 s before resumption; its original cleanup/error assertions are unchanged.
+Neither that matrix nor the published socket/process or benchmark matrix was
+duplicated.
+
+The new/changed shutdown selection passed under WSL2/Linux amd64, Go 1.27.1,
+GCC 15.2.0 and private ext4 temporary storage:
+
+| Package | Uncached count=10 | Race count=1 |
+| --- | --- | --- |
+| Event Hub | 1.398 s | 1.178 s |
+| SSE | 3.447 s | 2.307 s |
+
+The separately adapted AfterFunc ownership unit passed count=10 in 0.007 s and race count=1 in 1.017 s. The architecture package passed in 3.216 s; the documentation checker checked 114 documents. Gofmt and Windows Git diff --check passed. Only the eight authorized paths are modified; base HEAD is unchanged.
+
+From `next/backend`, with the same Go/GCC/offline exports shown above:
+
+```sh
+fixture_tmp=$(mktemp -d "$HOME/pi11-shutdown-tests.XXXXXX")
+trap 'rmdir "$fixture_tmp"' EXIT
+export TMPDIR="$fixture_tmp"
+gofmt -w internal/application/eventhub/{service,subscription,capability,evidence,lifecycle_test}.go \
+  internal/adapters/sse/{handler,lifecycle_test}.go
+cases='^(TestEventEvidence(LifecycleBalance|Shutdown.*|PendingCallbackRelease)|TestEventLifecycleConcurrentWriterRelease)$'
+go test ./internal/application/eventhub ./internal/adapters/sse -run "$cases" -count=10 -timeout=180s
+go test ./internal/application/eventhub ./internal/adapters/sse -run "$cases" -race -count=1 -timeout=180s
+go test ./internal/application/eventhub -run '^TestEventEvidenceAfterFuncOwnership$' -count=10 -timeout=90s
+go test ./internal/application/eventhub -run '^TestEventEvidenceAfterFuncOwnership$' -race -count=1 -timeout=90s
+go test ./internal/architecture -count=1 -timeout=90s
+```
+
+Repository-root checks are `PYTHONDONTWRITEBYTECODE=1 python3
+scripts/check_architecture_docs.py` and Windows Git
+`git -c safe.directory="$repo" diff --check`. The latter avoids the existing
+Windows-absolute worktree metadata limitation in WSL Git. No schema, workflow,
+hardware, unapproved file, commit, push or live CI change is included.
+
 ## Open acceptance evidence
 
-Direct timing distributions now have the bounded fixture evidence above.
-Successful shutdown's complete zero timer/task/hook ownership remains open,
-with a concrete counterexample and explicit proposed repair scope. Final F1 is
-not claimed. Physical behavior, power-loss durability, network acknowledgement,
-and latency outside the stated profiles remain outside this evidence.
+The scoped writer-cleanup and hub-owned callback-join defects are repaired.
+The historical timing profiles and published socket/process evidence retain
+their original source and fixture limits. Independent caller-operation shutdown,
+unmeasured cold/stalled same-event latency and arbitrary server/transport cleanup
+after a failed clear are not proved by this patch. Physical behavior and
+power-loss durability remain outside the software evidence. Full F1 is not claimed.

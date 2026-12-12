@@ -11,6 +11,7 @@ var ErrStreamShutdown = errors.New("event stream shutdown")
 
 type Service struct {
 	writers       sync.WaitGroup
+	callbacks     callbackOwner
 	mu            sync.Mutex
 	journal       Journal
 	subscriptions []*Subscription
@@ -27,9 +28,10 @@ func NewService(parent context.Context, journal Journal) (*Service, error) {
 	if parent == nil || journal == nil {
 		return nil, ErrInvalidEvent
 	}
-	ctx, cancel := context.WithCancel(parent)
 	EvidenceFrom(parent).Acquire(EvidenceLifetimeContext)
-	h := &Service{journal: journal, cancel: cancel, done: make(chan struct{}), hints: make(chan struct{}, 1), evidence: EvidenceFrom(parent)}
+	h := &Service{journal: journal, done: make(chan struct{}), hints: make(chan struct{}, 1), evidence: EvidenceFrom(parent)}
+	ctx, cancel := context.WithCancel(context.WithValue(parent, callbackOwnerKey{}, &h.callbacks))
+	h.cancel = cancel
 	h.evidence.Acquire(EvidenceDispatchTask)
 	go h.run(ctx)
 	return h, nil
@@ -121,7 +123,7 @@ func (h *Service) subscribe(ctx context.Context, cap ReadCapability, cursor stri
 		return nil, ErrCapacityExceeded
 	}
 
-	live, stop := cap.withExpiry(ctx)
+	live, stop := cap.withExpiry(context.WithValue(ctx, callbackOwnerKey{}, &h.callbacks))
 	s := &Subscription{service: h, capability: cap, ctx: live, stop: stop, cursor: cursor, wake: make(chan struct{}, 1), writer: writer}
 	unwatch, err := cap.watch(live, func() {
 		h.mu.Lock()
@@ -133,11 +135,16 @@ func (h *Service) subscribe(ctx context.Context, cap ReadCapability, cursor stri
 		return nil, err
 	}
 	s.unwatch = unwatch
-	s.stopWatch = evidenceAfterFunc(live, EvidenceSubscriptionHook, func() {
+	s.stopWatch, err = evidenceAfterFunc(live, EvidenceSubscriptionHook, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		s.checkLocked()
 	})
+	if err != nil {
+		unwatch()
+		stop()
+		return nil, err
+	}
 	if writer {
 		h.evidence.Acquire(EvidenceWriterTask)
 		h.writers.Add(1)
@@ -161,9 +168,13 @@ func (h *Service) run(ctx context.Context) {
 		h.closeSubscriptions()
 		h.mu.Unlock()
 		h.writers.Wait()
+		h.callbacks.closeAndWait()
 		h.evidence.Release(EvidenceLifetimeContext)
 		h.evidence.Release(EvidenceDispatchTask)
+		h.mu.Lock()
+		h.diagnostics.UnfinishedShutdownTasks = 0
 		close(h.done)
+		h.mu.Unlock()
 	}()
 	timer := time.NewTicker(time.Second)
 	h.evidence.Acquire(EvidenceDispatchTicker)
@@ -220,7 +231,12 @@ func (h *Service) run(ctx context.Context) {
 			}
 			call, cancel := context.WithTimeout(s.ctx, time.Second)
 			cancel = EvidenceCancel(s.ctx, EvidenceReplayDeadline, cancel)
-			stop := evidenceAfterFunc(ctx, EvidenceReplayHook, cancel)
+			stop, hookErr := evidenceAfterFunc(ctx, EvidenceReplayHook, cancel)
+			if hookErr != nil {
+				cancel()
+				h.mu.Unlock()
+				return
+			}
 			h.mu.Unlock()
 			page, err := h.journal.Replay(call, s.capability, cursor, MaxTurnEvents)
 			stop()
@@ -294,7 +310,13 @@ func (h *Service) Close(ctx context.Context) error {
 		return nil
 	case <-bounded.Done():
 		h.mu.Lock()
-		h.diagnostics.UnfinishedShutdownTasks = 1
+		// Another Close may have completed while this caller's budget expired.
+		// Never overwrite completed shutdown with a stale unfinished count.
+		select {
+		case <-h.done:
+		default:
+			h.diagnostics.UnfinishedShutdownTasks = 1
+		}
 		h.mu.Unlock()
 		return ErrShutdownIncomplete
 	}

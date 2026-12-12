@@ -129,6 +129,8 @@ func (h *Service) closeSubscription(s *Subscription, err error) {
 	}
 	s.closed = true
 	s.failure = err
+	// Unregister/stop never waits here: a transferred callback may need h.mu.
+	// Its owner remains charged until completion and is joined by run.
 	s.stopWatch()
 	s.unwatch()
 	s.stop()

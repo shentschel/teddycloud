@@ -194,6 +194,7 @@ func writeFrame(ctx context.Context, writer *http.ResponseController, check func
 	}
 	e := ev.EvidenceFrom(ctx)
 	e.Acquire(ev.EvidenceWriteScope)
+	e.Acquire(ev.EvidenceWriteDeadline)
 	defer e.Release(ev.EvidenceWriteScope)
 	cancelled := make(chan struct{})
 	e.Acquire(ev.EvidenceWriteHook)
@@ -208,8 +209,15 @@ func writeFrame(ctx context.Context, writer *http.ResponseController, check func
 		} else {
 			e.Release(ev.EvidenceWriteHook)
 		}
-		if err == nil && ctx.Err() == nil {
-			err = writer.SetWriteDeadline(time.Time{})
+		// Release every successfully installed deadline, including failed writes,
+		// rejected checks, cancellation and panic. Join the interrupt first so
+		// it cannot reinstall a deadline after cleanup. Preserve the primary error.
+		clearErr := writer.SetWriteDeadline(time.Time{})
+		if clearErr == nil {
+			e.Release(ev.EvidenceWriteDeadline)
+		}
+		if err == nil {
+			err = clearErr
 		}
 	}()
 	if check != nil {

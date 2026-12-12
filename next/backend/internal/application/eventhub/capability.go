@@ -112,17 +112,21 @@ func (c ReadCapability) watch(ctx context.Context, callback func()) (func(), err
 		a.watchers = make(map[*byte]func())
 	}
 	key := new(byte)
-	e := EvidenceFrom(ctx)
-	if e != nil {
-		e.Acquire(EvidenceCapabilityHook)
-		original := callback
-		callback = func() { defer e.Release(EvidenceCapabilityHook); original() }
+	owner := callbackOwnerFrom(ctx)
+	if !owner.acquire() {
+		return nil, ErrStreamShutdown
 	}
-	a.watchers[key] = callback
+	e := EvidenceFrom(ctx)
+	e.Acquire(EvidenceCapabilityHook)
+	finish := func() {
+		e.Release(EvidenceCapabilityHook)
+		owner.release()
+	}
+	a.watchers[key] = func() { defer finish(); callback() }
 	return func() {
 		a.mu.Lock()
 		if _, pending := a.watchers[key]; pending {
-			e.Release(EvidenceCapabilityHook)
+			finish()
 		}
 		delete(a.watchers, key)
 		a.mu.Unlock()
@@ -199,4 +203,48 @@ func (c ProducerCapability) Authorize(e Envelope) error {
 // OwnsRead rejects capabilities from another owner even for equal tenant text.
 func (a *Authority) OwnsRead(c ReadCapability) bool {
 	return a != nil && c.authority == a && c.Authorize() == nil
+}
+
+// callbackOwner retains ownership across unregister/stop racing callback start.
+// Sealing prevents late registration from racing Wait when its count is zero.
+// It stores no callbacks and starts no waiter goroutine.
+type callbackOwner struct {
+	mu     sync.Mutex
+	tasks  sync.WaitGroup
+	sealed bool
+}
+type callbackOwnerKey struct{}
+
+func callbackOwnerFrom(ctx context.Context) *callbackOwner {
+	if ctx == nil {
+		return nil
+	}
+	o, _ := ctx.Value(callbackOwnerKey{}).(*callbackOwner)
+	return o
+}
+func (o *callbackOwner) acquire() bool {
+	if o == nil {
+		return true
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.sealed {
+		return false
+	}
+	o.tasks.Add(1)
+	return true
+}
+func (o *callbackOwner) release() {
+	if o != nil {
+		o.tasks.Done()
+	}
+}
+
+// Only the dispatcher finalizer waits, outside h.mu and every callback.
+// All writers and dispatch calls have ended before this admission seal.
+func (o *callbackOwner) closeAndWait() {
+	o.mu.Lock()
+	o.sealed = true
+	o.mu.Unlock()
+	o.tasks.Wait()
 }

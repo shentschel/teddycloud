@@ -66,6 +66,9 @@ func TestEventLifecyclePartialReplay(t *testing.T) {
 	handler := NewHandler(h, fixed(c))
 	w := &blockedWriter{ResponseRecorder: httptest.NewRecorder(), short: true}
 	handler.ServeHTTP(w, streamRequest(t, "http://local.invalid/", cursor))
+	if !w.deadline.IsZero() {
+		t.Fatal("partial-write deadline retained")
+	}
 	fragment := w.Body.String()
 	if strings.HasSuffix(fragment, "\n\n") || strings.Contains(fragment, "stream.reset") {
 		t.Fatal("partial frame gained a terminator")
@@ -122,6 +125,12 @@ func TestEventLifecycleBlockedWriter(t *testing.T) {
 				limit += ev.OperationTimeout
 			}
 			waitForHandler(t, done, limit)
+			w.mu.Lock()
+			deadline := w.deadline
+			w.mu.Unlock()
+			if !deadline.IsZero() {
+				t.Fatal("blocked-writer deadline retained")
+			}
 			body := w.Body.String()
 			if !strings.HasPrefix(body, "id: ") || strings.Contains(body, "stream.reset") || strings.HasSuffix(body, "\n\n") {
 				t.Fatalf("expected partial frame and no reset, got %q", body)
@@ -201,70 +210,353 @@ func drainWriterEvidence(t *testing.T, e *ev.Evidence) {
 	}
 }
 
-// The response-controller deadline is inspected separately from logical scope
-// counters. An error currently leaves a future transport deadline installed;
-// balance alone must never be presented as proof of clearing that deadline.
+// Deadline state and hook balance are checked independently at cleanup.
+type deadlineExitWriter struct {
+	*httptest.ResponseRecorder
+	evidence                     *ev.Evidence
+	mode                         string
+	setErr, clearErr             error
+	deadline                     time.Time
+	installs, clears, interrupts int
+	hookJoined                   bool
+	entered, proceed             chan struct{}
+	bound                        context.Context
+}
+
+func (w *deadlineExitWriter) SetWriteDeadline(d time.Time) error {
+	if d.IsZero() {
+		w.clears++
+		a, r := w.evidence.Balance(ev.EvidenceWriteHook)
+		w.hookJoined = a == 1 && r == 1
+		if w.clearErr != nil {
+			return w.clearErr
+		}
+		w.deadline = d
+		return nil
+	}
+	if !d.After(time.Now()) {
+		w.interrupts++
+		w.deadline = d
+		close(w.entered)
+		select {
+		case <-w.proceed:
+		case <-w.bound.Done():
+			return w.bound.Err()
+		}
+		return nil
+	}
+	w.installs++
+	if w.setErr != nil {
+		return w.setErr
+	}
+	w.deadline = d
+	return nil
+}
+func (w *deadlineExitWriter) Write(p []byte) (int, error) {
+	switch w.mode {
+	case "write-error":
+		return 0, io.ErrClosedPipe
+	case "short-write":
+		return w.ResponseRecorder.Write(p[:len(p)-1])
+	}
+	return w.ResponseRecorder.Write(p)
+}
+func (w *deadlineExitWriter) FlushError() error {
+	if w.mode == "flush-error" {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 func TestEventEvidenceWriteExit(t *testing.T) {
-	for _, ending := range []string{"normal", "error", "panic", "cancel", "check-error"} {
+	for _, ending := range []string{"normal", "write-error", "short-write", "flush-error", "panic", "check-panic", "cancel", "check-error", "check-cancel", "pre-cancel", "set-error"} {
 		t.Run(ending, func(t *testing.T) {
-			e := &ev.Evidence{}
-			ctx, cancel := context.WithCancel(ev.WithEvidence(t.Context(), e))
-			defer cancel()
-			w := &blockedWriter{ResponseRecorder: httptest.NewRecorder(), cut: make(chan struct{})}
-			rc := http.NewResponseController(w)
-			var got error
-			var recovered any
-			check := func() error {
-				if ending == "check-error" {
-					return ev.ErrRevoked
+			for _, failClear := range []bool{false, true} {
+				name := "clear-ok"
+				if failClear {
+					name = "clear-error"
 				}
-				return nil
-			}
-			func() {
-				defer func() { recovered = recover() }()
-				got = writeFrame(ctx, rc, check, func() error {
-					switch ending {
-					case "error":
-						return io.ErrClosedPipe
-					case "panic":
-						panic("evidence writer panic")
-					case "cancel":
-						cancel()
-						return context.Canceled
+				t.Run(name, func(t *testing.T) {
+					e := &ev.Evidence{}
+					bound, finish := context.WithTimeout(t.Context(), 2*time.Second)
+					defer finish()
+					ctx, cancel := context.WithCancel(ev.WithEvidence(bound, e))
+					defer cancel()
+					clearErr := errors.New("synthetic clear failure")
+					w := &deadlineExitWriter{ResponseRecorder: httptest.NewRecorder(), evidence: e, mode: ending, bound: bound, entered: make(chan struct{}), proceed: make(chan struct{})}
+					resume := sync.OnceFunc(func() { close(w.proceed) })
+					defer resume()
+					if failClear {
+						w.clearErr = clearErr
 					}
-					return nil
+					if ending == "pre-cancel" {
+						cancel()
+					}
+					if ending == "set-error" {
+						w.setErr = ev.ErrUnavailable
+					}
+					check := func() error {
+						switch ending {
+						case "check-error":
+							return ev.ErrRevoked
+						case "check-panic":
+							panic("writer panic")
+						case "check-cancel":
+							cancel()
+						}
+						return nil
+					}
+					var got error
+					var recovered any
+					writes := 0
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						defer func() { recovered = recover() }()
+						got = writeFrame(ctx, http.NewResponseController(w), check, func() error {
+							writes++
+							switch ending {
+							case "panic":
+								panic("writer panic")
+							case "cancel":
+								cancel()
+								select {
+								case <-w.entered:
+								case <-bound.Done():
+									return bound.Err()
+								}
+								return context.Canceled
+							}
+							return flushFrame(w, http.NewResponseController(w), []byte("data: synthetic\n\n"))
+						})
+					}()
+					if ending == "cancel" {
+						select {
+						case <-w.entered:
+						case <-bound.Done():
+							t.Fatal("cancellation hook did not start")
+						}
+					}
+					// Permit an already-started callback to finish; cleanup itself must join it.
+					resume()
+					select {
+					case <-done:
+					case <-bound.Done():
+						t.Fatal("write did not join")
+					}
+					installed := ending != "pre-cancel" && ending != "set-error"
+					wantScopes := int64(0)
+					if installed {
+						wantScopes = 1
+						if w.clears != 1 || !w.hookJoined {
+							t.Fatal("cleanup missing or preceded hook join", w.clears, w.hookJoined)
+						}
+						if !failClear && !w.deadline.IsZero() {
+							t.Fatal("deadline retained")
+						}
+						if failClear && w.deadline.IsZero() {
+							t.Fatal("failed clear reported release")
+						}
+					} else if w.clears != 0 || writes != 0 {
+						t.Fatal("uninstalled deadline or write touched")
+					}
+					if ending == "cancel" && w.interrupts != 1 {
+						t.Fatal("running cancellation hook not exercised")
+					}
+					for _, kind := range []ev.EvidenceResource{ev.EvidenceWriteScope, ev.EvidenceWriteHook} {
+						a, r := e.Balance(kind)
+						if a != wantScopes || r != wantScopes {
+							t.Fatal("unbalanced write ownership", kind, a, r)
+						}
+					}
+					if ending == "panic" || ending == "check-panic" {
+						if recovered != "writer panic" {
+							t.Fatal("panic replaced", recovered)
+						}
+						return
+					}
+					if recovered != nil {
+						t.Fatal(recovered)
+					}
+					var want error
+					switch ending {
+					case "write-error":
+						want = io.ErrClosedPipe
+					case "short-write":
+						want = io.ErrShortWrite
+					case "flush-error":
+						want = io.ErrUnexpectedEOF
+					case "cancel", "check-cancel", "pre-cancel":
+						want = context.Canceled
+					case "check-error":
+						want = ev.ErrRevoked
+					case "set-error":
+						want = ev.ErrUnavailable
+					default:
+						if failClear {
+							want = clearErr
+						}
+					}
+					if got != want {
+						t.Fatalf("error precedence changed: got %v want %v", got, want)
+					}
+					if strings.HasPrefix(ending, "check-") && writes != 0 {
+						t.Fatal("rejected check reached write")
+					}
 				})
-			}()
-			if ending == "panic" && recovered != "evidence writer panic" {
-				t.Fatal("panic not propagated")
 			}
-			if ending != "panic" && recovered != nil {
-				t.Fatal(recovered)
+		})
+	}
+}
+
+// A full frame followed by a failed deadline clear is not permission to send
+// another frame. The actual handler must stop without a reset or retry.
+type clearFailureWriter struct {
+	*httptest.ResponseRecorder
+	clears, writes int
+}
+
+func (w *clearFailureWriter) SetWriteDeadline(d time.Time) error {
+	if d.IsZero() {
+		w.clears++
+		// Admission probe and header cleanup succeed; event cleanup fails.
+		if w.clears == 3 {
+			return io.ErrClosedPipe
+		}
+	}
+	return nil
+}
+func (w *clearFailureWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestEventWriterDeadlineClearFailureStopsHandler(t *testing.T) {
+	o, h := owner(t, tenantA)
+	l := lease(t, o, boxA)
+	cap := scope(t, o, "box", boxA)
+	cursor := barrier(t, o, cap)
+	report(t, o, l, 1, "stopped")
+	report(t, o, l, 2, "stopped")
+	page, err := o.Replay(t.Context(), cap, cursor, 2)
+	if err != nil || len(page.Records) != 2 {
+		t.Fatal("fixture", err)
+	}
+	want, err := eventFrame(page.Records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &clearFailureWriter{ResponseRecorder: httptest.NewRecorder()}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+	r.Header.Set("Last-Event-ID", cursor)
+	done := make(chan struct{})
+	go func() { defer close(done); NewHandler(h, fixed(cap)).ServeHTTP(w, r) }()
+	waitForHandler(t, done, 3*time.Second)
+	if ctx.Err() != nil {
+		t.Fatal("watchdog masked cleanup failure")
+	}
+	if w.clears != 3 || w.writes != 1 || w.Body.String() != string(want) {
+		t.Fatal("handler continued after clear failure")
+	}
+	if err := h.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+		t.Fatal(d)
+	}
+}
+
+// Store the controller state separately from task lifetime. A rejected clear
+// leaves an unconfirmed deadline even after the writer and hub have joined.
+type ownershipDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	cancel    context.CancelFunc
+	failClear bool
+	clears    int
+	deadline  time.Time
+}
+
+func (w *ownershipDeadlineWriter) SetWriteDeadline(d time.Time) error {
+	if d.IsZero() {
+		w.clears++
+		if w.failClear && w.clears == 3 {
+			return io.ErrClosedPipe
+		}
+	}
+	w.deadline = d
+	return nil
+}
+func (w *ownershipDeadlineWriter) Flush() {
+	if w.Body.Len() > 0 && !w.failClear {
+		w.cancel()
+	}
+}
+func TestEventEvidenceShutdownWriterOwnership(t *testing.T) {
+	for _, failClear := range []bool{false, true} {
+		name := "clear-success"
+		if failClear {
+			name = "clear-failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			o, h, observed, e := evidenceOwner(t)
+			l := lease(t, o, boxA)
+			grant := scope(t, o, "box", boxA)
+			cursor := barrier(t, o, grant)
+			report(t, o, l, 1, "stopped")
+			page, err := o.Replay(t.Context(), grant, cursor, 1)
+			if err != nil || len(page.Records) != 1 {
+				t.Fatal("fixture replay", err)
 			}
-			if ending == "normal" && got != nil {
-				t.Fatal(got)
+			want, err := eventFrame(page.Records[0])
+			if err != nil {
+				t.Fatal(err)
 			}
-			if (ending == "error" || ending == "cancel" || ending == "check-error") && got == nil {
-				t.Fatal("error not propagated")
+			bounded, finish := context.WithTimeout(observed, 2*time.Second)
+			defer finish()
+			ctx, cancel := context.WithCancel(bounded)
+			defer cancel()
+			w := &ownershipDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, failClear: failClear}
+			r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			r.Header.Set("Last-Event-ID", cursor)
+			done := make(chan struct{})
+			go func() { defer close(done); NewHandler(h, fixed(grant)).ServeHTTP(w, r) }()
+			waitForHandler(t, done, 3*time.Second)
+			if bounded.Err() != nil {
+				t.Fatal("watchdog masked writer completion")
 			}
-			for _, kind := range []ev.EvidenceResource{ev.EvidenceWriteScope, ev.EvidenceWriteHook} {
-				acquired, released := e.Balance(kind)
-				if acquired != 1 || released != 1 {
-					t.Fatal("write scope/hook not balanced at return", kind, acquired, released)
+			if failClear && ctx.Err() != nil {
+				t.Fatal("cancellation masked clear failure")
+			}
+			if w.Body.String() != string(want) || w.clears != 3 {
+				t.Fatal("incorrect frame or cleanup attempt")
+			}
+			if !failClear && !w.deadline.IsZero() || failClear && w.deadline.IsZero() {
+				t.Fatal("unproven deadline release")
+			}
+			closeCtx, stop := context.WithTimeout(t.Context(), time.Second)
+			defer stop()
+			if err := o.Close(closeCtx); err != nil {
+				t.Fatal(err)
+			}
+			// No callback polling/drain: the successful Close is the completion fence.
+			for kind := ev.EvidenceResource(0); kind <= ev.EvidenceWriteHook; kind++ {
+				a, r := e.Balance(kind)
+				remaining := int64(0)
+				if kind == ev.EvidenceWriteDeadline && failClear {
+					remaining = 1
+				}
+				if a-r != remaining {
+					t.Errorf("resource %d acquired=%d released=%d want remaining=%d", kind, a, r, remaining)
 				}
 			}
-			w.mu.Lock()
-			deadline := w.deadline
-			w.mu.Unlock()
-			if ending == "normal" || ending == "panic" {
-				if !deadline.IsZero() {
-					t.Fatal("successful/panic cleanup did not clear deadline")
-				}
-			} else if ending == "error" || ending == "check-error" {
-				if !deadline.After(time.Now()) {
-					t.Fatal("expected current outstanding future-deadline behavior")
-				}
-				t.Log("OPEN: error exit retains future writer deadline; logical scope balance is not timer release")
+			a, rCount := e.Balance(ev.EvidenceWriteDeadline)
+			if a != 2 || rCount != 2 && !failClear || rCount != 1 && failClear {
+				t.Fatal("header/event deadline accounting", a, rCount)
+			}
+			if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+				t.Fatal(d)
 			}
 		})
 	}

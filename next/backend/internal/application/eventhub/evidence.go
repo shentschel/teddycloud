@@ -59,6 +59,8 @@ const (
 	EvidenceOwnerShutdownDeadline
 	EvidenceWriterTask
 	EvidenceWriteScope
+	// Deadline release is confirmed only by a successful controller clear.
+	EvidenceWriteDeadline
 	EvidenceWriteHook
 	evidenceResourceCount
 )
@@ -152,20 +154,26 @@ func EvidenceCancel(ctx context.Context, kind EvidenceResource, cancel context.C
 	}
 }
 
-// evidenceAfterFunc counts ownership until either stop prevents execution or
-// the callback actually returns. A false stop is deliberately NOT a join.
-func evidenceAfterFunc(ctx context.Context, kind EvidenceResource, f func()) func() bool {
+// evidenceAfterFunc retains owner and evidence until stop prevents execution
+// or the callback actually returns. Stopping is nonblocking, including from the
+// callback itself; the service finalizer performs the separate owner join.
+func evidenceAfterFunc(ctx context.Context, kind EvidenceResource, f func()) (func() bool, error) {
+	owner := callbackOwnerFrom(ctx)
+	if !owner.acquire() {
+		return nil, ErrStreamShutdown
+	}
 	e := EvidenceFrom(ctx)
-	if e == nil {
-		return context.AfterFunc(ctx, f)
+	if e == nil && owner == nil {
+		return context.AfterFunc(ctx, f), nil
 	}
 	e.Acquire(kind)
-	stop := context.AfterFunc(ctx, func() { defer e.Release(kind); f() })
+	finish := func() { e.Release(kind); owner.release() }
+	stop := context.AfterFunc(ctx, func() { defer finish(); f() })
 	return func() bool {
 		stopped := stop()
 		if stopped {
-			e.Release(kind)
+			finish()
 		}
 		return stopped
-	}
+	}, nil
 }

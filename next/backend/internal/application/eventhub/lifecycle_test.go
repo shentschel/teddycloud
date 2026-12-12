@@ -364,9 +364,8 @@ func TestEventEvidenceLifecycleBalance(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// Existing Close joins dispatch and writer work. Pending AfterFunc callbacks
-			// may require this separate, bounded fixture drain (see gap test below).
-			evidenceDrain(t, ctx, e)
+			// No fixture drain: successful Close itself must join owned callbacks.
+			evidenceBalanced(t, e)
 			h.mu.Lock()
 			retained := len(h.subscriptions) + len(s.queue) + s.charged
 			h.mu.Unlock()
@@ -392,11 +391,76 @@ func TestEventEvidenceLifecycleBalance(t *testing.T) {
 	}
 }
 
-// A scheduler gate outside every production lock holds a callback already
-// transferred out of Authority.watchers by Revoke. No event behavior is changed.
-// This is a regression characterization of an OPEN acceptance gap, not a clean
-// shutdown assertion: Close currently returns success before that hook joins.
-func TestEventEvidenceShutdownOutstandingRevoke(t *testing.T) {
+// Wait for the actual dispatcher finalizer, not a sleep-based scheduling guess.
+func evidenceWaitSealed(t *testing.T, ctx context.Context, h *Service) {
+	t.Helper()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		h.callbacks.mu.Lock()
+		sealed := h.callbacks.sealed
+		h.callbacks.mu.Unlock()
+		if sealed {
+			return
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			t.Fatal("dispatcher did not reach callback join")
+		}
+	}
+}
+
+// Every call is bounded while an owned callback is held outside production
+// locks. Failed callers do not abandon the service join; a final retry succeeds.
+func evidenceCloseBlocked(t *testing.T, ctx context.Context, h *Service) {
+	t.Helper()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := h.Close(canceled); !errors.Is(err, ErrShutdownIncomplete) {
+		t.Fatal("canceled close", err)
+	}
+	evidenceWaitSealed(t, ctx, h)
+	expired, finish := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	if err := h.Close(expired); !errors.Is(err, ErrShutdownIncomplete) {
+		finish()
+		t.Fatal("expired close", err)
+	}
+	finish()
+	deadline, finish := context.WithTimeout(ctx, 20*time.Millisecond)
+	if err := h.Close(deadline); !errors.Is(err, ErrShutdownIncomplete) {
+		finish()
+		t.Fatal("bounded close returned before callback", err)
+	}
+	finish()
+	select {
+	case <-h.done:
+		t.Fatal("shutdown completed with an outstanding callback")
+	default:
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 1 {
+		t.Fatal("incomplete shutdown accounting", d)
+	}
+}
+func evidenceCloseComplete(t *testing.T, ctx context.Context, h *Service, e *Evidence) {
+	t.Helper()
+	if err := h.Close(ctx); err != nil {
+		t.Fatal("final close retry", err)
+	}
+	// This assertion is immediate: no fixture callback drain after success.
+	evidenceBalanced(t, e)
+	h.mu.Lock()
+	retained := len(h.subscriptions)
+	h.mu.Unlock()
+	if retained != 0 {
+		t.Fatal("retained subscriptions", retained)
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+		t.Fatal(d)
+	}
+}
+
+func TestEventEvidenceShutdownRevokeJoin(t *testing.T) {
 	e := &Evidence{}
 	bounded, stop := context.WithTimeout(t.Context(), 2*time.Second)
 	defer stop()
@@ -411,7 +475,8 @@ func TestEventEvidenceShutdownOutstandingRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Subscribe(ctx, cap, "0"); err != nil {
+	s, err := h.Subscribe(ctx, cap, "0")
+	if err != nil {
 		t.Fatal(err)
 	}
 	entered, resume, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -432,29 +497,200 @@ func TestEventEvidenceShutdownOutstandingRevoke(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("revoke hook did not start")
 	}
-	if err := h.Close(ctx); err != nil {
-		t.Fatal("unexpected close failure", err)
-	}
+	evidenceCloseBlocked(t, ctx, h)
+	// Unregister remains nonblocking/idempotent even after transfer by Revoke.
+	s.Close()
+	s.Close()
+	s.unwatch()
+	s.unwatch()
+	s.stopWatch()
+	s.stopWatch()
 	acquired, released := e.Balance(EvidenceCapabilityHook)
 	if acquired-released != 1 {
-		t.Fatalf("expected one outstanding transferred hook, got %d", acquired-released)
+		t.Fatal("transferred hook ownership lost", acquired, released)
 	}
-	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
-		t.Fatal(d)
+	// Concurrent successful Close callers share the same dispatcher join.
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- h.Close(ctx) }()
 	}
-	select {
-	case <-joined:
-		t.Fatal("gated revoke unexpectedly joined")
-	default:
-	}
-	t.Log("OPEN: successful Close and zero diagnostics coexist with one outstanding capability hook")
 	resumeOnce()
+	for range 2 {
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal("concurrent Close", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("concurrent Close callers did not join")
+		}
+	}
+	evidenceCloseComplete(t, ctx, h, e)
 	select {
 	case <-joined:
 	case <-ctx.Done():
-		t.Fatal("revoke did not finish after fixture release")
+		t.Fatal("revoke caller did not join")
 	}
-	evidenceDrain(t, ctx, e)
+}
+
+// The same registered AfterFunc seam is used by subscription cancellation and
+// dispatch interruption. A held callback must outlive neither successful Close.
+func TestEventEvidenceShutdownAfterFuncJoin(t *testing.T) {
+	for _, kind := range []EvidenceResource{EvidenceSubscriptionHook, EvidenceReplayHook} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			e := &Evidence{}
+			bounded, finish := context.WithTimeout(t.Context(), 2*time.Second)
+			defer finish()
+			ctx := WithEvidence(bounded, e)
+			h, err := NewService(ctx, &testJournal{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close(context.Background())
+			owned, cancel := context.WithCancel(context.WithValue(ctx, callbackOwnerKey{}, &h.callbacks))
+			defer cancel()
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			stop, err := evidenceAfterFunc(owned, kind, func() { close(entered); <-resume })
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("owned hook did not start")
+			}
+			if stop() || stop() {
+				t.Fatal("running hook was reported stopped")
+			}
+			evidenceCloseBlocked(t, ctx, h)
+			release()
+			evidenceCloseComplete(t, ctx, h, e)
+		})
+	}
+}
+
+type evidenceBoundReplay struct {
+	ready, entered, resume, returned chan struct{}
+}
+
+func (j *evidenceBoundReplay) Replay(ctx context.Context, cap ReadCapability, cursor string, limit int) (ReplayPage, error) {
+	if limit == 0 {
+		return ReplayPage{Barrier: "0", Complete: true}, nil
+	}
+	defer close(j.returned)
+	a := cap.authority
+	a.mu.Lock()
+	prior := make(map[*byte]bool, len(a.watchers))
+	for key := range a.watchers {
+		prior[key] = true
+	}
+	a.mu.Unlock()
+	call, release, err := cap.Bind(ctx)
+	if err != nil {
+		return ReplayPage{}, err
+	}
+	defer release()
+	a.mu.Lock()
+	for key, callback := range a.watchers {
+		if !prior[key] {
+			a.watchers[key] = func() { close(j.entered); <-j.resume; callback() }
+		}
+	}
+	a.mu.Unlock()
+	close(j.ready)
+	<-call.Done()
+	return ReplayPage{}, call.Err()
+}
+func TestEventEvidenceShutdownReplayBindingJoin(t *testing.T) {
+	e := &Evidence{}
+	bounded, finish := context.WithTimeout(t.Context(), 2*time.Second)
+	defer finish()
+	ctx := WithEvidence(bounded, e)
+	j := &evidenceBoundReplay{ready: make(chan struct{}), entered: make(chan struct{}), resume: make(chan struct{}), returned: make(chan struct{})}
+	h, err := NewService(ctx, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close(context.Background())
+	release := sync.OnceFunc(func() { close(j.resume) })
+	defer release()
+	a := testAuthority(t)
+	cap, err := a.IssueRead("control", "", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Subscribe(ctx, cap, "0"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-j.ready:
+	case <-ctx.Done():
+		t.Fatal("replay binding not reached")
+	}
+	revoked := make(chan struct{})
+	go func() { defer close(revoked); a.Revoke() }()
+	select {
+	case <-j.entered:
+	case <-ctx.Done():
+		t.Fatal("replay revoke not transferred")
+	}
+	evidenceCloseBlocked(t, ctx, h)
+	select {
+	case <-j.returned:
+	default:
+		t.Fatal("dispatcher did not finish replay before callback join")
+	}
+	release()
+	evidenceCloseComplete(t, ctx, h, e)
+	select {
+	case <-revoked:
+	case <-ctx.Done():
+		t.Fatal("revoke caller did not join")
+	}
+}
+
+func TestEventEvidencePendingCallbackRelease(t *testing.T) {
+	e := &Evidence{}
+	owner := &callbackOwner{}
+	ctx := context.WithValue(WithEvidence(t.Context(), e), callbackOwnerKey{}, owner)
+	a := testAuthority(t)
+	cap, err := a.IssueRead("control", "", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unwatch, err := cap.watch(ctx, func() { t.Error("unregistered callback ran") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := evidenceAfterFunc(ctx, EvidenceSubscriptionHook, func() { t.Error("stopped callback ran") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	unwatch()
+	unwatch()
+	if !stop() || stop() {
+		t.Fatal("stop was not idempotent")
+	}
+	joined := make(chan struct{})
+	go func() { owner.closeAndWait(); close(joined) }()
+	bounded, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	select {
+	case <-joined:
+	case <-bounded.Done():
+		t.Fatal("pending callbacks not released")
+	}
+	evidenceBalanced(t, e)
+	if _, err := cap.watch(ctx, func() {}); err != ErrStreamShutdown {
+		t.Fatal("late registration after seal", err)
+	}
+	if _, err := evidenceAfterFunc(ctx, EvidenceReplayHook, func() {}); err != ErrStreamShutdown {
+		t.Fatal("late AfterFunc after seal", err)
+	}
+	evidenceBalanced(t, e)
 }
 
 func TestEventEvidenceAfterFuncOwnership(t *testing.T) {
@@ -468,7 +704,10 @@ func TestEventEvidenceAfterFuncOwnership(t *testing.T) {
 			entered, exit, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(exit) })
 			defer release()
-			stop := evidenceAfterFunc(ctx, EvidenceReplayHook, func() { close(entered); <-exit; close(done) })
+			stop, err := evidenceAfterFunc(ctx, EvidenceReplayHook, func() { close(entered); <-exit; close(done) })
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !run {
 				if !stop() || stop() {
 					t.Fatal("stop semantics changed")
