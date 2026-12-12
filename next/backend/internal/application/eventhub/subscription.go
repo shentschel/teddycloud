@@ -52,7 +52,9 @@ func (s *Subscription) Next(ctx context.Context) (Record, error) {
 // take priority over a heartbeat.
 func (s *Subscription) NextFrame(ctx context.Context, idle time.Duration) (Record, error) {
 	timer := time.NewTimer(idle)
-	defer timer.Stop()
+	e := EvidenceFrom(ctx)
+	e.Acquire(EvidenceIdleTimer)
+	defer func() { timer.Stop(); e.Release(EvidenceIdleTimer) }()
 	return s.next(ctx, timer.C)
 }
 

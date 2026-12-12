@@ -428,3 +428,75 @@ func BenchmarkEventAcceptanceQueueOccupancy(b *testing.B) {
 		})
 	}
 }
+
+func TestEventEvidenceOperationBalance(t *testing.T) {
+	e := &ev.Evidence{}
+	ctx := ev.WithEvidence(t.Context(), e)
+	o, err := OpenLifecycleOwner(t.Context(), Config{Path: filepath.Join(t.TempDir(), "evidence.sqlite")}, SchemaMigrations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close(context.Background())
+	h, err := o.NewEventHub(ctx, eventTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := o.AcquireEventObservation(ctx, "22222222222222222222222222222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := o.EventReadCapability(ctx, "box", "22222222222222222222222222222222", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}}
+	before := e.Count(ev.EvidenceCommit)
+	if _, err := o.ObserveEvent(ctx, lease, 1, input); err != nil {
+		t.Fatal(err)
+	}
+	if e.Count(ev.EvidenceCommit) != before+1 {
+		t.Fatal("successful commit not observed exactly once")
+	}
+	before = e.Count(ev.EvidenceCommit)
+	if _, err := o.ObserveEvent(ctx, lease, 0, input); err == nil {
+		t.Fatal("stale observation unexpectedly committed")
+	}
+	if e.Count(ev.EvidenceCommit) != before {
+		t.Fatal("rollback reported successful commit")
+	}
+	if _, err := o.Replay(ctx, grant, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Replay(ctx, grant, "invalid", 1); err == nil {
+		t.Fatal("invalid replay unexpectedly succeeded")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := o.Replay(canceled, grant, "", 0); err == nil {
+		t.Fatal("canceled replay unexpectedly succeeded")
+	}
+	if err := o.RevokeEventReadCapabilities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Replay(ctx, grant, "", 0); err == nil {
+		t.Fatal("revoked replay unexpectedly succeeded")
+	}
+	if err := o.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for kind := ev.EvidenceResource(0); kind <= ev.EvidenceWriteHook; kind++ {
+		acquired, released := e.Balance(kind)
+		if acquired != released {
+			t.Errorf("resource %d acquired=%d released=%d", kind, acquired, released)
+		}
+	}
+	for _, kind := range []ev.EvidenceResource{ev.EvidenceOperationDeadline, ev.EvidenceTransactionCleanupDeadline, ev.EvidenceObservationReadbackDeadline, ev.EvidenceCapabilityExpiry, ev.EvidenceCapabilityHook, ev.EvidenceOwnerShutdownDeadline} {
+		acquired, _ := e.Balance(kind)
+		if acquired == 0 {
+			t.Fatal("unexercised SQLite resource", kind)
+		}
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+		t.Fatal(d)
+	}
+}

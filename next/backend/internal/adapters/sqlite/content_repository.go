@@ -65,6 +65,7 @@ func (database *Database) withinSQLTransaction(ctx context.Context, operation fu
 	// it returns to the pool, so cancellation cannot leak a shortened timeout.
 	defer func() {
 		restoreCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		cancel = ev.EvidenceCancel(ctx, ev.EvidenceTransactionCleanupDeadline, cancel)
 		defer cancel()
 		if _, err := connection.ExecContext(restoreCtx, busyTimeoutPragma(busyTimeoutMillis)); err != nil {
 			if database.events != nil {
@@ -111,6 +112,7 @@ func (database *Database) withinSQLTransaction(ctx context.Context, operation fu
 		}
 		return fmt.Errorf("commit sqlite transaction: %w", repositoryError(ctx, err))
 	}
+	ev.EvidenceFrom(ctx).Mark(ev.EvidenceCommit)
 	finished = true
 	collector.committed()
 	database.eventHint()

@@ -147,6 +147,7 @@ func (o *LifecycleOwner) ObserveEvent(ctx context.Context, lease EventObservatio
 	}
 	if err != nil {
 		read, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		cancel = ev.EvidenceCancel(ctx, ev.EvidenceObservationReadbackDeadline, cancel)
 		defer cancel()
 		var epoch string
 		var n uint64

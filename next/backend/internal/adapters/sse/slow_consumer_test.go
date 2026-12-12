@@ -259,7 +259,7 @@ func (w *acceptanceEndingWriter) Write(p []byte) (int, error) {
 func TestEventLifecycleFiniteWriterCleanup(t *testing.T) {
 	for _, action := range []string{"cancel", "revoke", "close", "restore", "error", "panic"} {
 		t.Run(action, func(t *testing.T) {
-			o, h := owner(t, tenantA)
+			o, h, observed, evidence := evidenceOwner(t)
 			l := lease(t, o, boxA)
 			cap := scope(t, o, "box", boxA)
 			cursor := barrier(t, o, cap)
@@ -276,7 +276,7 @@ func TestEventLifecycleFiniteWriterCleanup(t *testing.T) {
 				}
 			}
 			w := &acceptanceEndingWriter{acceptancePausedWriter: &acceptancePausedWriter{header: make(http.Header), entered: make(chan struct{}), proceed: make(chan struct{}), interrupted: make(chan struct{}), frames: make(chan string, 4)}, ending: action}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(observed, 3*time.Second)
 			resume := sync.OnceFunc(func() { close(w.proceed) })
 			done := make(chan struct{})
 			var recovered any
@@ -339,6 +339,18 @@ func TestEventLifecycleFiniteWriterCleanup(t *testing.T) {
 			}
 			if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
 				t.Fatal("transport cleanup", d)
+			}
+			if action != "restore" {
+				if err := o.Close(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			drainWriterEvidence(t, evidence)
+			for _, kind := range []ev.EvidenceResource{ev.EvidenceWriteScope, ev.EvidenceWriteHook, ev.EvidenceOwnerShutdownDeadline} {
+				acquired, _ := evidence.Balance(kind)
+				if acquired == 0 {
+					t.Fatal("unexercised writer resource", kind)
+				}
 			}
 			if action == "restore" {
 				if err := cap.Authorize(); !errors.Is(err, ev.ErrRevoked) {

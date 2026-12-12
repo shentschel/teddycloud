@@ -278,3 +278,205 @@ func BenchmarkEventAcceptanceLiveWrite(b *testing.B) {
 		})
 	}
 }
+
+type timingFixture struct {
+	name            string
+	boxes, retained int
+}
+
+// Same-event correlation is fixture-local: one report is outstanding globally,
+// one writer per box, and the complete canonical frame is compared to SQLite.
+// The bounded/mixed profiles describe retained rows, not socket saturation.
+func BenchmarkEventAcceptanceCommitStages(b *testing.B) {
+	for _, profile := range []timingFixture{{"empty", 1, 0}, {"bounded", 1, ev.MaxQueueEvents}, {"mixed", 2, ev.MaxTurnEvents}} {
+		b.Run(profile.name, func(b *testing.B) { runCommitStages(b, profile, b.N) })
+	}
+}
+
+func TestEventEvidenceCommitStages(t *testing.T) {
+	for _, profile := range []timingFixture{{"empty", 1, 0}, {"bounded", 1, ev.MaxQueueEvents}, {"mixed", 2, ev.MaxTurnEvents}} {
+		t.Run(profile.name, func(t *testing.T) { runCommitStages(t, profile, 4) })
+	}
+}
+
+// Only testing.B reports distributions; the same fixture is exercised under race.
+func runCommitStages(tb testing.TB, profile timingFixture, samples int) {
+	tb.Helper()
+	if samples < 1 || samples > 1000 {
+		tb.Fatal("use -benchtime=100x: bounded recorder supports 1..1000 samples")
+	}
+	observation := &ev.Evidence{}
+	observed := ev.WithEvidence(tb.Context(), observation)
+	o, err := sqlite.OpenLifecycleOwner(tb.Context(), sqlite.Config{Path: filepath.Join(tb.TempDir(), "timing.sqlite")}, sqlite.SchemaMigrations())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := o.Close(context.Background()); err != nil {
+			tb.Error(err)
+		}
+	})
+	h, err := o.NewEventHub(observed, tenantA)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	requestContext, cancel := context.WithCancel(observed)
+	var handlers sync.WaitGroup
+	tb.Cleanup(func() {
+		cancel()
+		bound, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		if err := h.Close(bound); err != nil {
+			tb.Error(err)
+		}
+	})
+	leases := make([]sqlite.EventObservationLease, profile.boxes)
+	writers := make([]*acceptanceLiveWriter, profile.boxes)
+	grants := make([]ev.ReadCapability, profile.boxes)
+	cursors := make([]string, profile.boxes)
+	sequences := make([]uint64, profile.boxes)
+	for box := range profile.boxes {
+		id := fmt.Sprintf("%032x", box+2)
+		leases[box], err = o.AcquireEventObservation(tb.Context(), id)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		grants[box], err = o.EventReadCapability(tb.Context(), "box", id, time.Now().Add(time.Hour))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		for seq := 1; seq <= profile.retained; seq++ {
+			_, err = o.ObserveEvent(tb.Context(), leases[box], uint64(seq), ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}})
+			if err != nil {
+				tb.Fatal(err)
+			}
+		}
+		sequences[box] = uint64(profile.retained)
+		page, err := o.Replay(tb.Context(), grants[box], "", 0)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		cursors[box] = page.Barrier
+		w := &acceptanceLiveWriter{header: make(http.Header), ready: make(chan struct{}), frames: make(chan acceptanceLiveFrame, 1)}
+		writers[box] = w
+		r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(requestContext)
+		r.Header.Set("Last-Event-ID", cursors[box])
+		handler := NewHandler(h, fixed(grants[box]))
+		handlers.Go(func() { handler.ServeHTTP(w, r) })
+		ready, stop := context.WithTimeout(tb.Context(), 2*time.Second)
+		select {
+		case <-w.ready:
+		case <-ready.Done():
+			tb.Fatal("timing stream admission timeout")
+		}
+		stop()
+	}
+	// NewEventHub initialization commits are outside the measured event series.
+	commitBase := int(observation.Count(ev.EvidenceCommit))
+	if observation.Count(ev.EvidenceEnqueue) != 0 || observation.Count(ev.EvidenceWrite) != 0 {
+		tb.Fatal("fixture setup unexpectedly delivered an event")
+	}
+	enqueue := make([]time.Duration, 0, samples)
+	write := make([]time.Duration, 0, samples)
+	dispatchWrite := make([]time.Duration, 0, samples)
+	bytesTotal := 0
+	if b, ok := tb.(*testing.B); ok {
+		b.ReportAllocs()
+		b.ResetTimer()
+	}
+	for i := range samples {
+		box := 0
+		if profile.boxes == 2 && i%4 == 3 {
+			box = 1
+		}
+		sequences[box]++
+		call, stop := context.WithTimeout(observed, 2*time.Second)
+		raw, err := o.ObserveEvent(call, leases[box], sequences[box], ev.ObservationInput{Type: ev.PlaybackObserved, Payload: ev.PlaybackPayload{State: "stopped"}})
+		if err != nil {
+			stop()
+			tb.Fatal(err)
+		}
+		var frame acceptanceLiveFrame
+		select {
+		case frame = <-writers[box].frames:
+		case <-call.Done():
+			stop()
+			tb.Fatal("timing frame timeout")
+		}
+		// The writer's notification is deliberately NOT the timing oracle.
+		poll := time.NewTicker(100 * time.Microsecond)
+		var written time.Time
+	wait:
+		for {
+			if at, ok := observation.Observation(ev.EvidenceWrite, i); ok {
+				written = at
+				break
+			}
+			select {
+			case <-poll.C:
+			case <-call.Done():
+				break wait
+			}
+		}
+		poll.Stop()
+		stop()
+		committed, commitOK := observation.Observation(ev.EvidenceCommit, commitBase+i)
+		queued, enqueueOK := observation.Observation(ev.EvidenceEnqueue, i)
+		if !commitOK || !enqueueOK || written.IsZero() || !queued.After(committed) || !written.After(queued) {
+			tb.Fatalf("missing/unordered successful milestones at sample %d", i)
+		}
+		page, err := o.Replay(tb.Context(), grants[box], cursors[box], 1)
+		if err != nil || len(page.Records) != 1 || !bytes.Equal(page.Records[0].Bytes, raw) {
+			tb.Fatal("same-event SQLite correspondence", err)
+		}
+		want, err := eventFrame(page.Records[0])
+		if err != nil || !bytes.Equal(frame.raw, want) {
+			tb.Fatal("same-event SSE correspondence", err)
+		}
+		cursors[box] = page.Records[0].Cursor
+		enqueue = append(enqueue, queued.Sub(committed))
+		write = append(write, written.Sub(committed))
+		dispatchWrite = append(dispatchWrite, written.Sub(queued))
+		bytesTotal += len(frame.raw)
+	}
+	if b, ok := tb.(*testing.B); ok {
+		b.StopTimer()
+	}
+	cancel()
+	closeContext, stop := context.WithTimeout(tb.Context(), 2*time.Second)
+	defer stop()
+	if err := h.Close(closeContext); err != nil {
+		tb.Fatal(err)
+	}
+	joined := make(chan struct{})
+	go func() { handlers.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-closeContext.Done():
+		tb.Fatal("timing handlers not joined")
+	}
+	if observation.Count(ev.EvidenceCommit) != uint64(commitBase+samples) ||
+		observation.Count(ev.EvidenceEnqueue) != uint64(samples) || observation.Count(ev.EvidenceWrite) != uint64(samples) {
+		tb.Fatal("extra/missing observations in measured series")
+	}
+	if d := h.Diagnostics(); d.ActiveSubscribers != 0 || d.QueuedBytes != 0 || d.UnfinishedShutdownTasks != 0 {
+		tb.Fatal("timing fixture retained hub resources", d)
+	}
+	if b, ok := tb.(*testing.B); ok {
+		for _, series := range []struct {
+			name   string
+			values []time.Duration
+		}{
+			{"commit-enqueue", enqueue}, {"commit-write-flush", write}, {"enqueue-write-flush", dispatchWrite},
+		} {
+			slices.Sort(series.values)
+			for _, p := range []int{50, 95, 99} {
+				b.ReportMetric(float64(series.values[(len(series.values)*p+99)/100-1].Nanoseconds()), fmt.Sprintf("%s-p%d-ns", series.name, p))
+			}
+		}
+		b.ReportMetric(float64(samples), "samples")
+		b.ReportMetric(float64(profile.boxes*profile.retained), "initial-retained-observations")
+		b.ReportMetric(float64(bytesTotal), "measured-frame-B")
+		b.Logf("fixture-local monotonic successful commit/enqueue/write+flush; %s; %d boxes, one outstanding event, mixed 3:1; os=%s arch=%s go=%s; warm after setup, finite memory sink, no network acknowledgement", profile.name, profile.boxes, runtime.GOOS, runtime.GOARCH, runtime.Version())
+	}
+}

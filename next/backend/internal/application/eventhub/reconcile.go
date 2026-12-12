@@ -237,6 +237,7 @@ func (h *Service) Reconcile(parent context.Context, cap ReadCapability, reader S
 		return out, err
 	}
 	bounded, cancel := context.WithTimeout(parent, OperationTimeout)
+	cancel = EvidenceCancel(parent, EvidenceReconcileDeadline, cancel)
 	defer cancel()
 	ctx, unbind, err := cap.Bind(bounded)
 	if err != nil {

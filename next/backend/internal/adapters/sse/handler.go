@@ -110,7 +110,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		started := false
 		err = writeFrame(sub.Context(), writer, sub.Check, func() error {
 			started = true
-			return flushFrame(w, writer, frame)
+			err := flushFrame(w, writer, frame)
+			if err == nil && record.Type != "" {
+				ev.EvidenceFrom(r.Context()).Mark(ev.EvidenceWrite)
+			}
+			return err
 		})
 		if err != nil {
 			if !started {
@@ -188,14 +192,21 @@ func writeFrame(ctx context.Context, writer *http.ResponseController, check func
 	if err := writer.SetWriteDeadline(time.Now().Add(ev.OperationTimeout)); err != nil {
 		return err
 	}
+	e := ev.EvidenceFrom(ctx)
+	e.Acquire(ev.EvidenceWriteScope)
+	defer e.Release(ev.EvidenceWriteScope)
 	cancelled := make(chan struct{})
+	e.Acquire(ev.EvidenceWriteHook)
 	stop := context.AfterFunc(ctx, func() {
 		defer close(cancelled)
+		defer e.Release(ev.EvidenceWriteHook)
 		_ = writer.SetWriteDeadline(time.Now())
 	})
 	defer func() {
 		if !stop() {
 			<-cancelled
+		} else {
+			e.Release(ev.EvidenceWriteHook)
 		}
 		if err == nil && ctx.Err() == nil {
 			err = writer.SetWriteDeadline(time.Time{})

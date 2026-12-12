@@ -98,7 +98,7 @@ func (a *Authority) Close() {
 		callback()
 	}
 }
-func (c ReadCapability) watch(callback func()) (func(), error) {
+func (c ReadCapability) watch(ctx context.Context, callback func()) (func(), error) {
 	a := c.authority
 	if a == nil {
 		return nil, ErrRevoked
@@ -112,9 +112,18 @@ func (c ReadCapability) watch(callback func()) (func(), error) {
 		a.watchers = make(map[*byte]func())
 	}
 	key := new(byte)
+	e := EvidenceFrom(ctx)
+	if e != nil {
+		e.Acquire(EvidenceCapabilityHook)
+		original := callback
+		callback = func() { defer e.Release(EvidenceCapabilityHook); original() }
+	}
 	a.watchers[key] = callback
 	return func() {
 		a.mu.Lock()
+		if _, pending := a.watchers[key]; pending {
+			e.Release(EvidenceCapabilityHook)
+		}
 		delete(a.watchers, key)
 		a.mu.Unlock()
 	}, nil
@@ -128,7 +137,7 @@ func (c ReadCapability) Bind(parent context.Context) (context.Context, context.C
 		return nil, nil, ErrInvalidEvent
 	}
 	ctx, cancel := c.withExpiry(parent)
-	unwatch, err := c.watch(cancel)
+	unwatch, err := c.watch(ctx, cancel)
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -141,9 +150,11 @@ func (c ReadCapability) Bind(parent context.Context) (context.Context, context.C
 
 func (c ReadCapability) withExpiry(parent context.Context) (context.Context, context.CancelFunc) {
 	if c.expires.IsZero() {
-		return context.WithCancel(parent)
+		ctx, cancel := context.WithCancel(parent)
+		return ctx, EvidenceCancel(parent, EvidenceCapabilityContext, cancel)
 	}
-	return context.WithDeadline(parent, c.expires)
+	ctx, cancel := context.WithDeadline(parent, c.expires)
+	return ctx, EvidenceCancel(parent, EvidenceCapabilityExpiry, cancel)
 }
 func (c ReadCapability) Authorize() error {
 	a := c.authority

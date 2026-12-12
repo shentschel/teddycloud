@@ -20,6 +20,7 @@ type eventState struct {
 	generation                                       uint64
 	authority                                        *ev.Authority
 	hub                                              *ev.Service
+	evidence                                         *ev.Evidence
 	fenced                                           atomic.Bool
 }
 
@@ -174,6 +175,7 @@ func (o *LifecycleOwner) NewEventHub(ctx context.Context, tenant string) (*ev.Se
 		return nil, err
 	}
 	db.events.hub = hub
+	db.events.evidence = ev.EvidenceFrom(lifetime)
 	return hub, nil
 }
 func (o *LifecycleOwner) EventReadCapability(ctx context.Context, kind, box string, expires time.Time) (ev.ReadCapability, error) {
@@ -335,6 +337,10 @@ func (db *Database) closeEvents() error {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if s.evidence != nil {
+		ctx = ev.WithEvidence(ctx, s.evidence)
+	}
+	cancel = ev.EvidenceCancel(ctx, ev.EvidenceOwnerShutdownDeadline, cancel)
 	defer cancel()
 	return s.hub.Close(ctx)
 }
@@ -483,5 +489,6 @@ func eventOperationContext(ctx context.Context) (context.Context, context.Cancel
 		return nil, nil, ev.ErrUnavailable
 	}
 	bounded, cancel := context.WithTimeout(ctx, ev.OperationTimeout)
+	cancel = ev.EvidenceCancel(ctx, ev.EvidenceOperationDeadline, cancel)
 	return bounded, cancel, nil
 }

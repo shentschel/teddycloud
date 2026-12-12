@@ -20,6 +20,7 @@ type Service struct {
 	done          chan struct{}
 	hints         chan struct{}
 	diagnostics   Diagnostics
+	evidence      *Evidence
 }
 
 func NewService(parent context.Context, journal Journal) (*Service, error) {
@@ -27,7 +28,9 @@ func NewService(parent context.Context, journal Journal) (*Service, error) {
 		return nil, ErrInvalidEvent
 	}
 	ctx, cancel := context.WithCancel(parent)
-	h := &Service{journal: journal, cancel: cancel, done: make(chan struct{}), hints: make(chan struct{}, 1)}
+	EvidenceFrom(parent).Acquire(EvidenceLifetimeContext)
+	h := &Service{journal: journal, cancel: cancel, done: make(chan struct{}), hints: make(chan struct{}, 1), evidence: EvidenceFrom(parent)}
+	h.evidence.Acquire(EvidenceDispatchTask)
 	go h.run(ctx)
 	return h, nil
 }
@@ -56,6 +59,7 @@ func (h *Service) SubscribeWriter(ctx context.Context, cap ReadCapability, curso
 		h.closeSubscription(s, ErrRevoked)
 		h.removeSubscription(s)
 		h.mu.Unlock()
+		h.evidence.Release(EvidenceWriterTask)
 		h.writers.Done()
 	})
 	return s, release, nil
@@ -119,7 +123,7 @@ func (h *Service) subscribe(ctx context.Context, cap ReadCapability, cursor stri
 
 	live, stop := cap.withExpiry(ctx)
 	s := &Subscription{service: h, capability: cap, ctx: live, stop: stop, cursor: cursor, wake: make(chan struct{}, 1), writer: writer}
-	unwatch, err := cap.watch(func() {
+	unwatch, err := cap.watch(live, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.closeSubscription(s, ErrRevoked)
@@ -129,12 +133,13 @@ func (h *Service) subscribe(ctx context.Context, cap ReadCapability, cursor stri
 		return nil, err
 	}
 	s.unwatch = unwatch
-	s.stopWatch = context.AfterFunc(live, func() {
+	s.stopWatch = evidenceAfterFunc(live, EvidenceSubscriptionHook, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		s.checkLocked()
 	})
 	if writer {
+		h.evidence.Acquire(EvidenceWriterTask)
 		h.writers.Add(1)
 	}
 	h.subscriptions = append(h.subscriptions, s)
@@ -156,10 +161,13 @@ func (h *Service) run(ctx context.Context) {
 		h.closeSubscriptions()
 		h.mu.Unlock()
 		h.writers.Wait()
+		h.evidence.Release(EvidenceLifetimeContext)
+		h.evidence.Release(EvidenceDispatchTask)
 		close(h.done)
 	}()
 	timer := time.NewTicker(time.Second)
-	defer timer.Stop()
+	h.evidence.Acquire(EvidenceDispatchTicker)
+	defer func() { timer.Stop(); h.evidence.Release(EvidenceDispatchTicker) }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -211,7 +219,8 @@ func (h *Service) run(ctx context.Context) {
 				continue
 			}
 			call, cancel := context.WithTimeout(s.ctx, time.Second)
-			stop := context.AfterFunc(ctx, cancel)
+			cancel = EvidenceCancel(s.ctx, EvidenceReplayDeadline, cancel)
+			stop := evidenceAfterFunc(ctx, EvidenceReplayHook, cancel)
 			h.mu.Unlock()
 			page, err := h.journal.Replay(call, s.capability, cursor, MaxTurnEvents)
 			stop()
@@ -234,6 +243,7 @@ func (h *Service) run(ctx context.Context) {
 						h.diagnostics.QueuedBytes += uint64(charge)
 						r.Bytes = append([]byte(nil), r.Bytes...)
 						s.queue = append(s.queue, r)
+						h.evidence.Mark(EvidenceEnqueue)
 						s.cursor = r.Cursor
 						h.diagnostics.Replayed++
 						select {
@@ -270,6 +280,11 @@ func (h *Service) Close(ctx context.Context) error {
 	}
 	h.mu.Unlock()
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Close may receive a different caller context; ownership belongs to h.
+	if h.evidence != nil {
+		bounded = WithEvidence(bounded, h.evidence)
+	}
+	cancel = EvidenceCancel(bounded, EvidenceShutdownDeadline, cancel)
 	defer cancel()
 	select {
 	case <-h.done:
